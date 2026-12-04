@@ -677,5 +677,260 @@ def survey(
         console.print(f"\nWrote {output}")
 
 
+@app.command()
+def monitor(
+    files: Annotated[
+        list[str],
+        typer.Argument(help="Capture files to monitor (pcap, pcapng, csv, jsonl, log)."),
+    ],
+    interval: Annotated[
+        float,
+        typer.Option("--interval", "-n", help="Polling interval in seconds."),
+    ] = 2.0,
+    show_duplicates: Annotated[
+        bool,
+        typer.Option(
+            "--show-duplicates/--hide-duplicates",
+            help="Show repeated findings with [xN] counts (default: hide).",
+        ),
+    ] = False,
+    duplicate_threshold: Annotated[
+        int,
+        typer.Option("--duplicate-threshold", help="With --show-duplicates, show after N repeats."),
+    ] = 1,
+    no_resume: Annotated[
+        bool,
+        typer.Option("--no-resume", help="Ignore saved checkpoints and start from byte 0."),
+    ] = False,
+    redact_macs: Annotated[
+        bool,
+        typer.Option("--redact-macs/--no-redact-macs", envvar="AIRWARDEN_REDACT_MACS"),
+    ] = True,
+) -> None:
+    """Monitor capture files for new data, deduplicate findings, and report live.
+
+    The tool polls each file every --interval seconds, parses incremental data,
+    and prints new wireless findings as they appear.  Duplicates are tracked and
+    either hidden or shown with a repeat count.
+    """
+    from airwarden.monitor.events import EventType, MonitorEvent
+    from airwarden.monitor.pipeline import MonitorPipeline
+
+    console = _console()
+    console.print(
+        "[bold]airwarden monitor[/] \u2014 passive file monitoring. "
+        "Nothing is transmitted; Ctrl-C to stop."
+    )
+
+    pipeline = MonitorPipeline(poll_interval=interval)
+    store = DedupStore()
+
+    for path in files:
+        try:
+            mf = pipeline.add_file(path, resume=not no_resume)
+            console.print(f"  Watching [bold]{mf.path}[/] (format: {mf.format})")
+        except Exception as exc:
+            console.print(f"  [red]Cannot add {path}: {exc}[/]")
+
+    if not pipeline.list_files():
+        console.print("[bold red]No files to monitor.[/]")
+        raise typer.Exit(EXIT_CAPTURE)
+
+    settings = load_settings(redact_macs=redact_macs)
+
+    def _on_ap(event: MonitorEvent) -> None:
+        d = event.data
+        bssid = d.get("bssid", "")
+        ssid = d.get("ssid", "")
+        enc = d.get("encryption", "")
+        ch = d.get("channel", "")
+        display_bssid = redact_mac(bssid) if settings.redact_macs and bssid else bssid
+        line = f"AP {display_bssid}  {ssid or '(hidden)'}  ch={ch}  enc={enc}"
+        rec, is_new = store.observe({"type": "ap", "bssid": bssid, "ssid": ssid, "enc": enc})
+        if show_duplicates and rec.count >= duplicate_threshold:
+            console.print(f"  [x{rec.count}] {line}", markup=False)
+        elif is_new:
+            console.print(f"  [NEW] {line}", markup=False)
+
+    def _on_handshake(event: MonitorEvent) -> None:
+        bssid = event.data.get("bssid", "")
+        display = redact_mac(bssid) if settings.redact_macs and bssid else bssid
+        line = f"HANDSHAKE {display}"
+        rec, is_new = store.observe({"type": "handshake", "bssid": bssid})
+        if show_duplicates and rec.count >= duplicate_threshold:
+            console.print(f"  [x{rec.count}] {line}", markup=False)
+        elif is_new:
+            console.print(f"  [NEW] {line}", markup=False)
+
+    def _on_pmkid(event: MonitorEvent) -> None:
+        bssid = event.data.get("bssid", "")
+        display = redact_mac(bssid) if settings.redact_macs and bssid else bssid
+        line = f"PMKID {display}"
+        rec, is_new = store.observe({"type": "pmkid", "bssid": bssid})
+        if show_duplicates and rec.count >= duplicate_threshold:
+            console.print(f"  [x{rec.count}] {line}", markup=False)
+        elif is_new:
+            console.print(f"  [NEW] {line}", markup=False)
+
+    def _on_open(event: MonitorEvent) -> None:
+        bssid = event.data.get("bssid", "")
+        ssid = event.data.get("ssid", "")
+        display = redact_mac(bssid) if settings.redact_macs and bssid else bssid
+        line = f"OPEN NETWORK {display}  {ssid or '(hidden)'}"
+        rec, is_new = store.observe({"type": "open", "bssid": bssid})
+        if show_duplicates and rec.count >= duplicate_threshold:
+            console.print(f"  [x{rec.count}] {line}", markup=False)
+        elif is_new:
+            console.print(f"  [NEW] {line}", markup=False)
+
+    def _on_wps(event: MonitorEvent) -> None:
+        bssid = event.data.get("bssid", "")
+        ssid = event.data.get("ssid", "")
+        display = redact_mac(bssid) if settings.redact_macs and bssid else bssid
+        line = f"WPS ENABLED {display}  {ssid or '(hidden)'}"
+        rec, is_new = store.observe({"type": "wps", "bssid": bssid})
+        if show_duplicates and rec.count >= duplicate_threshold:
+            console.print(f"  [x{rec.count}] {line}", markup=False)
+        elif is_new:
+            console.print(f"  [NEW] {line}", markup=False)
+
+    def _on_error(event: MonitorEvent) -> None:
+        console.print(f"  [yellow]ERROR {event.source_file}: {event.data.get('error', '')}[/]")
+
+    pipeline.event_bus.subscribe(EventType.AP_DISCOVERED, _on_ap)
+    pipeline.event_bus.subscribe(EventType.HANDSHAKE_DETECTED, _on_handshake)
+    pipeline.event_bus.subscribe(EventType.PMKID_DETECTED, _on_pmkid)
+    pipeline.event_bus.subscribe(EventType.OPEN_NETWORK, _on_open)
+    pipeline.event_bus.subscribe(EventType.WPS_DETECTED, _on_wps)
+    pipeline.event_bus.subscribe(EventType.FILE_ERROR, _on_error)
+
+    start = time.monotonic()
+    try:
+        while True:
+            pipeline.process_pending()
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        pass
+
+    pipeline.stop_monitoring()
+    duration = time.monotonic() - start
+    stats = pipeline.stats
+    console.print(
+        f"\nStopped after {duration:.0f}s. "
+        f"Parsed {stats.total_records_parsed} records, "
+        f"discovered {stats.total_new_aps} AP(s), "
+        f"{stats.errors} error(s)."
+    )
+
+
+@app.command()
+def knowledge(
+    query: Annotated[
+        str,
+        typer.Argument(help="Search query (or 'list' to show all, 'categories' for categories)."),
+    ] = "list",
+    category: Annotated[
+        str | None,
+        typer.Option("--category", "-c", help="Filter by category."),
+    ] = None,
+    tag: Annotated[
+        list[str] | None,
+        typer.Option("--tag", "-t", help="Filter by tag (repeatable)."),
+    ] = None,
+    detail: Annotated[
+        str | None,
+        typer.Option("--detail", "-d", help="Show full detail for a technique by node_id."),
+    ] = None,
+    encryption: Annotated[
+        str | None,
+        typer.Option("--encryption", "-e", help="Techniques relevant to an encryption type."),
+    ] = None,
+) -> None:
+    """Browse and search the Wi-Fi technique knowledge base (22 techniques)."""
+    from airwarden.knowledge.engine import KnowledgeEngine
+
+    console = _console()
+    engine = KnowledgeEngine()
+
+    if detail:
+        node = engine.get(detail)
+        if not node:
+            console.print(f"[red]Unknown technique: {detail}[/]")
+            raise typer.Exit(1)
+        console.print(f"\n[bold]{node.title}[/]  [{node.node_id}]")
+        console.print(f"Category: {node.category}   Risk: {node.risk_level}")
+        console.print(f"\n{node.description}")
+        if node.objective:
+            console.print(f"\n[bold]Objective:[/] {node.objective}")
+        if node.prerequisites:
+            console.print(f"[bold]Prerequisites:[/] {', '.join(node.prerequisites)}")
+        if node.required_tools:
+            console.print(f"[bold]Tools:[/] {', '.join(node.required_tools)}")
+        if node.command_templates:
+            console.print("\n[bold]Commands:[/]")
+            for cmd in node.command_templates:
+                root = " (root)" if cmd.requires_root else ""
+                mon = " (monitor)" if cmd.requires_monitor_mode else ""
+                console.print(f"  {cmd.tool}{root}{mon}: {cmd.template}")
+                if cmd.description:
+                    console.print(f"    {cmd.description}")
+        if node.success_conditions:
+            console.print(f"\n[bold]Success conditions:[/]")
+            for sc in node.success_conditions:
+                console.print(f"  - {sc}")
+        if node.authorization_requirements:
+            console.print(f"\n[bold yellow]Authorization:[/] {node.authorization_requirements}")
+        if node.related_nodes:
+            console.print(f"\n[bold]Related:[/] {', '.join(node.related_nodes)}")
+        if node.tags:
+            console.print(f"[bold]Tags:[/] {', '.join(node.tags)}")
+        return
+
+    if encryption:
+        nodes = engine.for_encryption(encryption)
+        if not nodes:
+            console.print(f"No techniques found for encryption: {encryption}")
+            return
+        console.print(f"\n[bold]Techniques for {encryption} networks:[/]")
+        table = Table()
+        for col in ("ID", "Title", "Risk", "Tools"):
+            table.add_column(col)
+        for n in nodes:
+            table.add_row(n.node_id, n.title, n.risk_level, ", ".join(n.required_tools[:3]))
+        console.print(table)
+        return
+
+    if query == "categories":
+        cats = engine.categories()
+        console.print("\n[bold]Knowledge base categories:[/]")
+        for cat in cats:
+            count = len(engine.get_by_category(cat))
+            console.print(f"  {cat} ({count} techniques)")
+        return
+
+    if query == "list":
+        nodes = engine.search(category=category or "", tags=tag)
+    else:
+        nodes = engine.search(query=query, category=category or "", tags=tag)
+
+    if not nodes:
+        console.print("No techniques found.")
+        return
+
+    table = Table(title=f"Knowledge base ({len(nodes)} techniques)")
+    for col in ("ID", "Title", "Category", "Risk", "Tags"):
+        table.add_column(col)
+    for n in nodes:
+        table.add_row(
+            n.node_id,
+            n.title,
+            n.category,
+            n.risk_level,
+            ", ".join(n.tags[:3]),
+        )
+    console.print(table)
+    console.print("\nUse --detail <node_id> for full technique details.")
+
+
 if __name__ == "__main__":
     app()
