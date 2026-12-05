@@ -26,7 +26,11 @@ engagements. It:
 - for each target, **describes** the single authorized follow-up action that would
   reveal the most (clientless PMKID request, or a single-client targeted deauth on
   a named BSSID/channel to capture a handshake) — advice only, nothing is sent,
-- can perform a small set of **gated** active actions against in-scope BSSIDs only.
+- can perform a small set of **gated** active actions against in-scope BSSIDs only,
+- **monitors growing capture files** (pcap, pcapng, csv, jsonl, log) in real time,
+  polling every few seconds, deduplicating findings, and reporting repeat counts,
+- ships a **knowledge base of 22 Wi-Fi security techniques** across 11 categories,
+  searchable by keyword, category, tag, encryption type, or finding code.
 
 Every active action goes through an `AuthorizationGate` that checks a signed-off
 scope file. Default mode is passive/audit.
@@ -43,6 +47,8 @@ scope file. Default mode is passive/audit.
 | `analyze` (passive) |   ✅   |   ✅   |    ✅    | Python 3.11+ only — reads an existing `.pcap` file  |
 | `live` (passive)    |   ✅   |   ⚠️   |    ❌    | Monitor-mode adapter and root — sniffs in real time |
 | `active` (gated)    |   ✅   |   ⚠️   |    ❌    | Monitor-mode adapter, root, and a running Bettercap |
+| `monitor` (passive) |   ✅   |   ✅   |    ✅    | Python 3.11+ only — reads existing capture files    |
+| `knowledge`         |   ✅   |   ✅   |    ✅    | Python 3.11+ only — offline technique reference     |
 
 `analyze` is fully cross-platform: it only reads a capture you already have, so
 you can triage on any machine. `live` and `active` drive a monitor-mode radio and
@@ -247,6 +253,70 @@ write and never performs an active action. The one-shot behavior is unchanged;
 `--follow` is opt-in. See [`docs/follow-mode.md`](docs/follow-mode.md) for the
 dedup key, the `[×N]` marker, the flags (`--interval`, `--show-duplicates` /
 `--hide-duplicates`, `--duplicate-threshold`), and the JSON schema.
+
+### `monitor` — live file monitoring (passive)
+
+Watch one or more capture files for new data, parse incrementally, and report
+findings as they appear — with deduplication and repeat counting:
+
+```bash
+airwarden monitor capture.pcap --interval 2
+```
+
+```bash
+# Multiple files, show repeat counts
+airwarden monitor scan-01.csv capture.pcapng --show-duplicates
+```
+
+The tool polls each file every `--interval` seconds (default: 2), parses any
+new bytes (pcap, pcapng, csv, jsonl, log formats are auto-detected), runs the
+wireless analysis pipeline, and prints each new finding once. Duplicates are
+tracked by a stable key; with `--show-duplicates` they reappear marked `[xN]`.
+
+Options:
+
+- `--interval 2` / `-n 2` — polling interval in seconds.
+- `--show-duplicates` / `--hide-duplicates` — show or hide repeated findings
+  (default: hide). When shown, each repeat carries an `[xN]` count.
+- `--duplicate-threshold 3` — with `--show-duplicates`, only surface a repeat
+  once its count reaches N.
+- `--no-resume` — ignore saved checkpoints and start parsing from byte 0.
+  By default, the tool resumes from where it left off (checkpoints are stored
+  in `~/.airwarden/monitor/checkpoints.json`).
+- `--redact-macs` / `--no-redact-macs` — MAC redaction (default: on).
+
+Supported file formats: **pcap**, **pcapng** (binary packet captures), **csv**
+(airodump-ng style), **jsonl** (one JSON object per line), **log** (line-based).
+Format is auto-detected from magic bytes or extension.
+
+### `knowledge` — Wi-Fi technique reference
+
+Browse and search the built-in knowledge base of 22 Wi-Fi security techniques:
+
+```bash
+# List all techniques
+airwarden knowledge
+
+# Search by keyword
+airwarden knowledge handshake
+
+# List categories
+airwarden knowledge categories
+
+# Filter by category
+airwarden knowledge --category wpa_psk
+
+# Techniques relevant to an encryption type
+airwarden knowledge --encryption wpa2
+
+# Full detail for a specific technique
+airwarden knowledge --detail wpa_handshake
+```
+
+Each technique includes: description, objective, required tools, command
+templates (with platform and privilege notes), success/failure conditions,
+authorization requirements, and links to related techniques. The knowledge
+base is fully offline — no network or API calls.
 
 ### Configuration
 
