@@ -8,6 +8,7 @@ import pytest
 from scapy.all import EAPOL, Dot11, Dot11Elt, Dot11ProbeReq, RadioTap, Raw, wrpcap
 
 import airwarden.pcap_extractor as px
+from tests.wifi_factory import eapol_key
 
 BSSID = "aa:bb:cc:dd:ee:01"
 CLIENT = "11:22:33:44:55:66"
@@ -18,11 +19,6 @@ _POST = (
     "Cookie: PHPSESSID=abc\r\n\r\nusername=free1&password=hunter2"
 )
 _EAP_ID = b"\x02\x01\x00\x11\x01" + b"CONTOSO\\juan"
-
-
-def _key(msg: int) -> bytes:
-    ki = {1: 0x0100, 2: 0x0200, 3: 0x0300, 4: 0x0600}[msg]
-    return bytes([0, 3, 0, 0, 0, (ki >> 8) & 0xFF, ki & 0xFF])
 
 
 def _frames() -> list:
@@ -43,12 +39,7 @@ def _frames() -> list:
         / Dot11ProbeReq()
         / Dot11Elt(ID="SSID", info=b"Starbucks")
     )
-    m1 = (
-        RadioTap()
-        / Dot11(type=2, subtype=0, addr1=CLIENT, addr2=BSSID, addr3=BSSID)
-        / EAPOL(version=2, type=3)
-        / Raw(load=_key(1))
-    )
+    m1 = eapol_key(1, bssid=BSSID, client=CLIENT)
     deauth = RadioTap() / Dot11(type=0, subtype=12, addr1=CLIENT, addr2=BSSID, addr3=BSSID)
     return [http, eap, probe, m1, deauth, deauth]
 

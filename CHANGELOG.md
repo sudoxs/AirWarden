@@ -6,7 +6,47 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- **EAPOL-Key parsing read the wrong offsets**, which is why a capture could contain
+  a complete 4-way handshake and still report none. `bytes(frame[EAPOL].payload)`
+  starts at `key_descriptor_type`, not at the EAPOL header, so `key_info`,
+  `replay_counter`, `nonce` and the PMKID KDE were all shifted and message
+  classification always fell through to `None`. Parsing now lives in one module
+  (`airwarden/eapol.py`) with the correct layout, and handshake completeness uses
+  replay-counter pairing (M1+M2 or M3+M4) instead of "any two of four frames".
+- **Key-info bit masks were one bit off** (`Key ACK`/`Key MIC`/`Secure`/`Install`),
+  so pairwise M3 (`0x13ca`) was misread.
+- **WPA2/WPA3 APs could be reported as `open` or `WEP`**: the Privacy bit was never
+  consulted, and information elements behind a malformed one were lost because
+  Scapy resynchronises on the declared structure rather than the declared length.
+  Elements are now walked as strict TLVs from the frame bytes; PMF detection also
+  accepts `MFPR` as well as `MFPC`.
+- **Hidden SSIDs stayed `<hidden>`** after a later probe response revealed the real
+  name (both the pcap and the live paths).
+- **Anonymous MSCHAPv2 hits**: the tshark query matched every EAP frame, so a plain
+  EAP-Identity exchange was reported as an MSCHAPv2 challenge/response.
+- **CSV export could emit spreadsheet formulas** when an SSID started with `=`,
+  `+`, `-` or `@`.
+- `analyze_frames` materialises its input, so a generator is no longer consumed by
+  the first pass and empty for the rest.
+
 ### Added
+- **`airwarden inspect`** — evidence triage for any mix of `.cap`/`.pcap`/`.pcapng`,
+  airodump-ng `.csv` and `iw dev scan` dumps. Per file it reports the **channel
+  scope** (`single_channel` … `multi_radio`, from channel share, change rate,
+  median dwell, and simultaneous multi-channel reception), the **relation** verdict
+  between files (`related` / `likely_related` / `uncertain` / `unrelated`, with a
+  warning when matching filenames hide non-matching contents), **cross-file
+  duplicates** (bssid / ssid / client), a ranked target, and a ready command plan
+  with BSSID/channel/client/filenames already substituted and each step tagged
+  `passive` / `active` / `intrusive`. `--template` fills a pasted cheat sheet
+  (`<BSSID>`, `<CH>`, `<CLIENT_MAC>`, `<iface>`, `<file>`, `<BSSID_FILE>`, `{{...}}`)
+  and reports what it could not know instead of guessing; `--watch` follows files a
+  capture is still writing and prints only new observations; `--out` writes the
+  whole case as JSON. New modules `capture_profile`, `file_facts`, `playbook`,
+  `case`; documented in the README.
+- **`airwarden relate A B`** — one-line verdict on whether two evidence files come
+  from the same run, with the individual signals and their scores.
 - **Live follow mode** for `airwarden survey` (`--follow` / `-f`): keep running
   and poll the inputs for new data, reporting findings as they appear with smart
   **deduplication**. Each finding has a stable key

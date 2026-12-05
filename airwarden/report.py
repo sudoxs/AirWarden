@@ -276,6 +276,17 @@ def to_json(
     )
 
 
+def _csv_safe(value: Any) -> Any:
+    """Keep a captured string from being evaluated as a spreadsheet formula.
+
+    An SSID is attacker-controlled and can legitimately start with ``=``, ``+``,
+    ``-`` or ``@``; a spreadsheet opening the exported CSV would evaluate it.
+    """
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 def to_csv(
     assessments: list[TargetAssessment],
     path: str,
@@ -292,7 +303,7 @@ def to_csv(
             writer.writerow(
                 {
                     "bssid": _mac(ap.bssid, redact_macs),
-                    "ssid": ap.ssid,
+                    "ssid": _csv_safe(ap.ssid),
                     "channel": ap.channel,
                     "encryption": _value(ap.encryption),
                     "wps_enabled": ap.wps_enabled,

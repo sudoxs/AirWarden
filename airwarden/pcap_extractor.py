@@ -205,7 +205,10 @@ _TSHARK_QUERIES: list[tuple[str, str, list[str]]] = [
     ("EAP_IDENTITY", "eap.identity", ["frame.number", "wlan.sa", "wlan.da", "eap.identity"]),
     ("HTTP_POST", 'http.request.method == "POST"',
      ["frame.number", "ip.src", "ip.dst", "http.host"]),
-    ("MSCHAPV2", "radius.Framed_MTU || eap", ["frame.number", "wlan.sa", "wlan.da"]),
+    # EAP type 26 is EAP-MSCHAPv2. The previous filter (``radius.Framed_MTU || eap``)
+    # matched every single EAP frame, so a plain EAP-Identity exchange was reported
+    # as if an MSCHAPv2 challenge/response had been captured.
+    ("MSCHAPV2", "eap.type == 26", ["frame.number", "wlan.sa", "wlan.da"]),
     ("NETNTLMV2", "ntlmssp.ntlmv2_response",
      ["frame.number", "ip.src", "ip.dst", "ntlmssp.auth.username"]),
 ]

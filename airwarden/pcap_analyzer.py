@@ -16,6 +16,7 @@ from scapy.all import (
     rdpcap,
 )
 
+from airwarden import eapol as _eapol
 from airwarden.http_exposure import detect_http_exposure
 from airwarden.models import AccessPoint, Encryption, Finding, TargetAssessment
 from airwarden.scan_classifier import classify_scan
@@ -49,23 +50,51 @@ _EAP_NAMES = {
 _WEAK_EAP = frozenset({4, 5, 6, 17})  # MD5, OTP, GTC, LEAP — crackable / downgradable
 
 
+class _Element:
+    """One 802.11 information element, read from the frame bytes."""
+
+    __slots__ = ("ID", "info")
+
+    def __init__(self, element_id: int, info: bytes) -> None:
+        self.ID = element_id
+        self.info = info
+
+
+def _iter_raw_ies(data: bytes) -> Iterator[_Element]:
+    """Walk a TLV byte stream, stopping at the first inconsistent length."""
+    offset = 0
+    while offset + 2 <= len(data):
+        element_id = data[offset]
+        length = data[offset + 1]
+        body = data[offset + 2 : offset + 2 + length]
+        if len(body) < length:
+            return
+        yield _Element(element_id, body)
+        offset += 2 + length
+
+
 def _iter_elts(frame: Any) -> Iterator[Any]:
+    """Yield every information element of a management frame, in order.
+
+    The elements are re-read from the frame bytes instead of walking Scapy's
+    layer chain. Scapy trusts each element's length byte while also parsing a
+    fixed structure, so one malformed or unexpected element (a truncated RSN IE,
+    a vendor element with a non-standard body) makes it resynchronise on the
+    wrong offset and swallow the elements behind it. Losing the RSN IE that way
+    turns a WPA2/WPA3 network into "WEP" or "open", so the bytes are walked
+    here as strict TLVs, which cannot drift.
+    """
     try:
         first = frame.getlayer(Dot11Elt)
+        if first is None:
+            return
+        raw = bytes(frame)
+        start = len(raw) - len(bytes(first))
     except Exception:
         return
-    elt = first
-    guard = 0
-    while elt is not None and guard < 64:
-        yield elt
-        try:
-            nxt = elt.payload
-        except Exception:
-            return
-        if not isinstance(nxt, Dot11Elt):
-            return
-        elt = nxt
-        guard += 1
+    if start <= 0:
+        return
+    yield from _iter_raw_ies(raw[start:])
 
 
 def _ssid_of(frame: Any) -> str:
@@ -132,9 +161,30 @@ def _rsn_pmf(info: bytes) -> bool:
         ac = int.from_bytes(info[idx : idx + 2], "little")
         idx += 2 + ac * 4
         caps = int.from_bytes(info[idx : idx + 2], "little")
-        return bool(caps & 0x80)
+        # bit 6 = MFPR (required), bit 7 = MFPC (capable)
+        return bool(caps & 0xC0)
     except Exception:
         return False
+
+
+def _privacy_bit(frame: Any) -> bool:
+    """True when the beacon/probe-response capability field has Privacy set.
+
+    Privacy without an RSN/WPA information element is the only on-air signal a
+    WEP network gives: WEP has no IE of its own.
+    """
+    for layer in ("Dot11Beacon", "Dot11ProbeResp"):
+        try:
+            lyr = frame.getlayer(layer)
+        except Exception:
+            lyr = None
+        if lyr is None:
+            continue
+        try:
+            return bool(int(lyr.cap) & 0x0010)
+        except Exception:
+            return False
+    return False
 
 
 def _rsn_info(frame: Any) -> tuple[Encryption, bool]:
@@ -148,6 +198,8 @@ def _rsn_info(frame: Any) -> tuple[Encryption, bool]:
             return _rsn_akm_encryption(info), _rsn_pmf(info)
         if eid == _VENDOR_IE_ID and info.startswith(_MS_OUI + b"\x01"):
             return Encryption.WPA, False
+    if _privacy_bit(frame):
+        return Encryption.WEP, False
     return Encryption.OPEN, False
 
 
@@ -200,13 +252,18 @@ def extract_aps(frames) -> dict[str, AccessPoint]:
             continue
         if not bssid:
             continue
+        ssid = _ssid_of(f)
         if bssid not in aps:
             aps[bssid] = AccessPoint(
                 bssid=bssid,
-                ssid=_ssid_of(f) or "<hidden>",
+                ssid=ssid or "<hidden>",
                 channel=_channel_of(f),
             )
         ap = aps[bssid]
+        # A hidden SSID is revealed by a later probe-response or directed beacon;
+        # keep the first non-empty name instead of freezing "<hidden>" forever.
+        if ssid and ap.ssid in ("", "<hidden>"):
+            ap.ssid = ssid
         ap.beacon_count += 1
         enc, pmf = _rsn_info(f)
         if _rank(enc) > _rank(ap.encryption):
@@ -217,26 +274,19 @@ def extract_aps(frames) -> dict[str, AccessPoint]:
 
 
 def _classify_eapol_msg(raw: bytes) -> int | None:
-    if len(raw) < 7 or raw[1] != 3:
-        return None
-    key_info = int.from_bytes(raw[5:7], "big")
-    ack = bool(key_info & 0x0100)
-    mic = bool(key_info & 0x0200)
-    secure = bool(key_info & 0x0400)
-    if ack and not mic and not secure:
-        return 1
-    if not ack and mic and not secure:
-        return 2
-    if ack and mic:
-        return 3
-    if not ack and mic and secure:
-        return 4
-    return None
+    """Return the 4-way message number (1..4) for an EAPOL-Key body.
+
+    ``raw`` is normally ``bytes(frame[EAPOL].payload)``, which starts at
+    ``key_descriptor_type``; :mod:`airwarden.eapol` handles the offsets and also
+    accepts a complete EAPOL frame.
+    """
+    return _eapol.classify_message(raw)
 
 
 def detect_handshakes(frames) -> set[str]:
     """Return BSSIDs where a complete 4-way handshake was observed."""
     seen: dict[tuple[str, str], set[int]] = defaultdict(set)
+    replays: dict[tuple[str, str], dict[int, int]] = defaultdict(dict)
     for f in frames:
         if not f.haslayer(EAPOL):
             continue
@@ -247,17 +297,18 @@ def detect_handshakes(frames) -> set[str]:
             addr2 = d.addr2.lower()
         except Exception:
             continue
-        raw = bytes(f[EAPOL].payload or b"")
-        msg = _classify_eapol_msg(raw)
-        if msg is None:
+        parsed = _eapol.parse(bytes(f[EAPOL].payload or b""))
+        if parsed is None or parsed.message is None:
             continue
-        client = addr1 if msg in (1, 3) else addr2
-        seen[(bssid, client)].add(msg)
+        client = addr1 if parsed.message in (1, 3) else addr2
+        key = (bssid, client)
+        seen[key].add(parsed.message)
+        replays[key].setdefault(parsed.message, parsed.replay_counter)
 
     complete: set[str] = set()
-    for (bssid, _client), nums in seen.items():
-        if (1 in nums and 2 in nums) or (3 in nums and 4 in nums):
-            complete.add(bssid)
+    for key, nums in seen.items():
+        if _eapol.complete_pair(nums, replays[key]):
+            complete.add(key[0])
     return complete
 
 
@@ -607,7 +658,13 @@ def _evil_twin_ssids(aps: dict[str, AccessPoint], probed: set[str]) -> list[str]
 
 
 def analyze_frames(frames) -> tuple[list[TargetAssessment], dict]:
-    """Analyze an in-memory frame iterable (shared by file and live paths)."""
+    """Analyze an in-memory frame iterable (shared by file and live paths).
+
+    The pipeline makes several passes over the frames, so a generator is
+    materialised once; otherwise every pass after the first would see an empty
+    capture and report no access points.
+    """
+    frames = list(frames)
     aps = extract_aps(frames)
     handshakes = detect_handshakes(frames)
     pmkids = detect_pmkid(frames)

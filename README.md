@@ -48,6 +48,7 @@ scope file. Default mode is passive/audit.
 | `live` (passive)    |   ✅   |   ⚠️   |    ❌    | Monitor-mode adapter and root — sniffs in real time |
 | `active` (gated)    |   ✅   |   ⚠️   |    ❌    | Monitor-mode adapter, root, and a running Bettercap |
 | `monitor` (passive) |   ✅   |   ✅   |    ✅    | Python 3.11+ only — reads existing capture files    |
+| `inspect` / `relate` |   ✅   |   ✅   |    ✅    | Python 3.11+ only — reads files you already have     |
 | `knowledge`         |   ✅   |   ✅   |    ✅    | Python 3.11+ only — offline technique reference     |
 
 `analyze` is fully cross-platform: it only reads a capture you already have, so
@@ -288,6 +289,110 @@ Options:
 Supported file formats: **pcap**, **pcapng** (binary packet captures), **csv**
 (airodump-ng style), **jsonl** (one JSON object per line), **log** (line-based).
 Format is auto-detected from magic bytes or extension.
+
+### `inspect` — evidence triage (passive)
+
+Point it at whatever a capture run produced — `.cap`/`.pcap`/`.pcapng`, an
+airodump-ng `.csv`, or an `iw dev scan` dump — in any combination, and it answers
+the questions that normally cost a manual pass:
+
+```bash
+airwarden inspect scan-01.cap scan-01.csv
+airwarden inspect scan-01.cap -t cheatsheet.md --filled-out filled.md
+airwarden inspect scan-01.cap scan-01.csv --watch --interval 2
+```
+
+**Channel scope.** Was the radio parked on one channel or sweeping? Each file gets
+a verdict derived from the frames themselves (per-channel share, channel-change
+rate, median dwell, and channels heard in the same instant — one radio cannot hear
+channel 6 and channel 36 simultaneously, so that means more than one capture):
+
+```text
+Channel scope — scan-01.cap: single_channel ch=6 (100%)
+  • 6 channel-tagged frames across 1 channel(s); channel 6 holds 100.0%
+  • verdict: single_channel (confidence 60%)
+  ! Capture is only 1.3s long; a channel verdict from this window is weak.
+  → Locked capture: only channel 6 is covered. Re-capture with
+    `airodump-ng --band abg` (or `-c 1,6,11`) to see neighbouring channels.
+```
+
+Verdicts: `single_channel`, `mostly_single_channel`, `multi_channel_fixed`,
+`channel_hopping`, `wide_scan`, `multi_radio`, `no_wifi`, `unknown`.
+
+**Do these files belong together?** Every pair is scored on shared BSSIDs, shared
+SSIDs, channel overlap, clients, encryption conflicts and capture/file timestamps:
+
+```text
+┃ A           ┃ B           ┃ Verdict ┃ Confidence ┃ Why                                             ┃
+│ scan-01.cap │ scan-01.csv │ related │ medium     │ Shared inventory (1 BSSIDs, 1 SSIDs)            │
+```
+
+Verdicts are `related` / `likely_related` / `uncertain` / `unrelated`. A file with
+no comparable inventory is reported `uncertain`, never `unrelated`. A pair whose
+names match (`scan-01.cap` + `scan-01.csv`) but whose contents do not raises
+*"Filenames suggest the same airodump run, but the contents do not match"* — the
+usual symptom of a renamed or replaced capture.
+
+**Duplicates across files** are listed per kind (`bssid`, `ssid`, `client`), each
+with the files it was seen in.
+
+**Target + commands.** The APs are ranked (open / WEP / WPS / material captured /
+clients) and the best target gets a command plan whose BSSID, channel, client and
+file names are already substituted, each tagged `passive` / `active` /
+`intrusive`:
+
+```text
+$ sudo airodump-ng -c 6 --bssid f0:9f:c2:6a:88:26 -w Corp-Net wlan0mon
+$ hcxpcapngtool -o Corp-Net.hc22000 /cases/scan-01.cap
+$ hashcat -m 22000 Corp-Net.hc22000 /usr/share/wordlists/rockyou.txt
+$ airdecap-ng -e 'Corp Net' -p '<PSK>' /cases/scan-01.cap
+```
+
+Nothing is executed — the plan is printed as text. A value that was not observed
+(here the PSK) stays a visible `<PSK>` rather than being guessed.
+
+**Cheat-sheet filling.** `--template` substitutes `<BSSID>`, `<CH>`, `<CHANNEL>`,
+`<CLIENT_MAC>`, `<SSID_TARGET>`, `<BSSID_FILE>`, `<iface>`, `<file>`, `<BSSID_LEGIT>`,
+`<other_client>`, `{{...}}` and friends in a pasted walkthrough, writes the result
+to `--filled-out`, and prints what is still missing:
+
+```text
+Cheat-sheet: 119 placeholder(s) filled, 20 left for you → filled.md
+  still manual: <CHALLENGE>, <IP>, <MAC>, <PASS>, <RESPONSE>, <YOUR_MAC>, ...
+```
+
+`<MAC>` is deliberately left alone: in most walkthroughs it means the tester's own
+adapter on one line and a target client on the next, so guessing it would be wrong.
+
+Options: `--iface`/`-i` (default `wlan0mon`), `--ssid`, `--bssid` (force the
+target), `--template`/`-t`, `--filled-out`, `--out`/`-o` (whole case as JSON),
+`--no-commands`, `--watch`/`-w` with `--interval`, `--wordlist`, `--my-mac`.
+
+**`--watch`** polls files that airodump-ng is still writing and prints only
+observations it has not printed before, attributed to the file they came from:
+
+```text
+[live.cap] channel scope: new -> single_channel
+[live.cap] HIGH     HANDSHAKE_CAPTURED f0:9f:c2:6a:88:26 :: 4-way handshake observed
+[live.cap] channel scope: single_channel -> multi_channel_fixed
+[live.cap] HIGH     OPEN_NETWORK f0:9f:c2:71:22:11 :: AP advertises an open network
+```
+
+### `relate` — is this `.csv` from the same run as that `.cap`?
+
+```bash
+airwarden relate scan-01.cap scan-01.csv
+```
+
+```text
+unrelated  (medium confidence)
+Zero overlap: 1 AP(s) in scan-01.cap vs 1 in scan-01.csv, and no SSID or client is shared.
+[warning] Filenames suggest the same airodump run, but the contents do not match.
+         One of them was probably replaced or renamed.
+```
+
+A single shared BSSID is `related`; a shared SSID or client is only
+`likely_related`; a file with nothing to compare is `uncertain`.
 
 ### `knowledge` — Wi-Fi technique reference
 

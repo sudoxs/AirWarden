@@ -104,6 +104,22 @@ def test_to_csv_valid_and_redacted(tmp_path: Path, assessments) -> None:
     assert rows[1]["encryption"] == "open"
 
 
+def test_csv_export_neutralises_formula_ssids(tmp_path: Path) -> None:
+    payload = TargetAssessment(
+        ap=AccessPoint(
+            bssid="aa:bb:cc:dd:ee:09",
+            ssid="=cmd|'/C calc'!A0",
+            channel=1,
+            encryption=Encryption.OPEN,
+        ),
+        risk_score=20.0,
+    )
+    out = tmp_path / "formula.csv"
+    to_csv([payload], str(out))
+    row = next(csv.DictReader(out.read_text(encoding="utf-8").splitlines()))
+    assert row["ssid"] == "'=cmd|'/C calc'!A0"  # prefixed, never a live formula
+
+
 class _Checker(HTMLParser):
     """Collects text and verifies that every opened non-void tag is closed."""
 

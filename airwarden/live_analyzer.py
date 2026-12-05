@@ -18,13 +18,13 @@ from typing import Any
 
 from scapy.all import EAPOL, Dot11, Dot11Beacon, Dot11ProbeReq, Dot11ProbeResp
 
+from airwarden import eapol as _eapol_mod
 from airwarden.http_exposure import _bssid_of as _http_bssid_of
 from airwarden.http_exposure import frame_exposures
 from airwarden.models import AccessPoint, Finding, TargetAssessment
 from airwarden.pcap_analyzer import (
     _OWE_AKM,
     _channel_of,
-    _classify_eapol_msg,
     _eap_from_frame,
     _evil_twin_ssids,
     _has_wps,
@@ -46,6 +46,7 @@ class LiveAnalyzer:
     def __init__(self) -> None:
         self.aps: dict[str, AccessPoint] = {}
         self._eapol: dict[tuple[str, str], set[int]] = defaultdict(set)
+        self._replays: dict[tuple[str, str], dict[int, int]] = defaultdict(dict)
         self._pmkids: set[str] = set()
         self._transition: set[str] = set()
         self._owe: set[str] = set()
@@ -105,10 +106,14 @@ class LiveAnalyzer:
             return
         if not bssid:
             return
+        ssid = _ssid_of(f)
         ap = self.aps.get(bssid)
         if ap is None:
-            ap = AccessPoint(bssid=bssid, ssid=_ssid_of(f) or "<hidden>", channel=_channel_of(f))
+            ap = AccessPoint(bssid=bssid, ssid=ssid or "<hidden>", channel=_channel_of(f))
             self.aps[bssid] = ap
+        elif ssid and ap.ssid in ("", "<hidden>"):
+            # A hidden SSID is revealed later by a probe-response/directed beacon.
+            ap.ssid = ssid
         ap.beacon_count += 1
         enc, pmf = _rsn_info(f)
         if _rank(enc) > _rank(ap.encryption):
@@ -135,11 +140,13 @@ class LiveAnalyzer:
             addr2 = d.addr2.lower()
         except Exception:
             return
-        msg = _classify_eapol_msg(raw)
-        if msg is None:
+        parsed = _eapol_mod.parse(raw)
+        if parsed is None or parsed.message is None:
             return
-        client = addr1 if msg in (1, 3) else addr2
-        self._eapol[(bssid, client)].add(msg)
+        client = addr1 if parsed.message in (1, 3) else addr2
+        key = (bssid, client)
+        self._eapol[key].add(parsed.message)
+        self._replays[key].setdefault(parsed.message, parsed.replay_counter)
 
     def _update_eap(self, f: Any) -> None:
         parsed = _eap_from_frame(f)
@@ -171,9 +178,9 @@ class LiveAnalyzer:
 
     def _complete_handshakes(self) -> set[str]:
         out: set[str] = set()
-        for (bssid, _client), nums in self._eapol.items():
-            if (1 in nums and 2 in nums) or (3 in nums and 4 in nums):
-                out.add(bssid)
+        for key, nums in self._eapol.items():
+            if _eapol_mod.complete_pair(nums, self._replays[key]):
+                out.add(key[0])
         return out
 
     def snapshot(self) -> tuple[list[TargetAssessment], dict]:

@@ -7,6 +7,7 @@ import os
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Annotated, Any
 
 import typer
@@ -23,8 +24,12 @@ from airwarden.audit_report import render as render_survey
 from airwarden.audit_report import to_json_file
 from airwarden.auth_gate import AuthorizationError, AuthorizationGate
 from airwarden.bettercap_client import BettercapClient
+from airwarden.capture_profile import describe
+from airwarden.case import Case, CaseWatcher, build_case
 from airwarden.config import load_settings, redact_mac
 from airwarden.exposure import classify_exposures, is_leak
+from airwarden.file_facts import facts_from_path
+from airwarden.file_facts import relate as relate_facts
 from airwarden.follow import (
     CsvTailer,
     DedupStore,
@@ -42,6 +47,7 @@ from airwarden.live_analyzer import LiveAnalyzer
 from airwarden.models import TargetAssessment
 from airwarden.pcap_analyzer import analyze_pcap
 from airwarden.pcap_extractor import extract as extract_artifacts
+from airwarden.playbook import Target, build_values, fill_template
 from airwarden.report import to_html, to_json, top_finding
 from airwarden.risk_scorer import score_target
 from airwarden.scan_ingestor import IncrementalScan, ScanResult, ingest
@@ -875,7 +881,7 @@ def knowledge(
                 if cmd.description:
                     console.print(f"    {cmd.description}")
         if node.success_conditions:
-            console.print(f"\n[bold]Success conditions:[/]")
+            console.print("\n[bold]Success conditions:[/]")
             for sc in node.success_conditions:
                 console.print(f"  - {sc}")
         if node.authorization_requirements:
@@ -930,6 +936,361 @@ def knowledge(
         )
     console.print(table)
     console.print("\nUse --detail <node_id> for full technique details.")
+
+def _risk_style(risk: str) -> str:
+    return {"passive": "green", "active": "yellow", "intrusive": "red"}.get(risk, "white")
+
+
+def _render_case(
+    console: Console,
+    case: Case,
+    *,
+    target: Target | None,
+    show_commands: bool,
+) -> None:
+    """Print the per-file inventory, correlations and the chosen target."""
+    files = Table(title="Evidence files", show_lines=False)
+    for col in ("File", "Kind", "Frames", "APs", "Channels", "Channel scope"):
+        files.add_column(col, overflow="fold")
+    for fa in case.files:
+        if fa.error:
+            files.add_row(Text(fa.name), fa.kind, Text("—"), Text("—"), Text("—"),
+                          Text(f"unreadable: {fa.error}", style="red"))
+            continue
+        scope = describe(fa.profile) if fa.profile else "—"
+        files.add_row(
+            Text(fa.name),
+            fa.kind,
+            str(fa.facts.frames) if fa.facts.frames is not None else "—",
+            str(fa.facts.ap_count),
+            ", ".join(str(c) for c in sorted(fa.facts.channels)) or "—",
+            Text(scope),
+        )
+    console.print(files)
+
+    for fa in case.files:
+        prof = fa.profile
+        if prof is None:
+            continue
+        console.print(f"\n[bold]Channel scope — {fa.name}[/]: {describe(prof)}")
+        for line in prof.evidence:
+            console.print(f"  • {line}")
+        for warning in prof.warnings:
+            console.print(Text(f"  ! {warning}", style="yellow"))
+        for rec in prof.recommendations:
+            console.print(Text(f"  → {rec}", style="dim"))
+
+    if len(case.files) > 1:
+        rel = Table(title="File relations")
+        for col in ("A", "B", "Verdict", "Confidence", "Why"):
+            rel.add_column(col, overflow="fold")
+        style = {
+            "related": "green",
+            "likely_related": "cyan",
+            "uncertain": "yellow",
+            "unrelated": "red",
+        }
+        for r in case.relations:
+            rel.add_row(
+                Text(Path(r.a).name),
+                Text(Path(r.b).name),
+                Text(r.verdict, style=style.get(r.verdict, "white")),
+                r.confidence,
+                Text(r.explanation),
+            )
+        console.print(rel)
+
+    if case.duplicates:
+        dup = Table(title="Cross-file duplicates")
+        for col in ("Kind", "Value", "Seen in"):
+            dup.add_column(col, overflow="fold")
+        for d in case.duplicates[:15]:
+            dup.add_row(d.kind, Text(d.value), Text(", ".join(d.files)))
+        console.print(dup)
+        if len(case.duplicates) > 15:
+            console.print(f"  … {len(case.duplicates) - 15} more")
+
+    for warning in case.warnings:
+        console.print(Text(f"[warning] {warning}", style="yellow"))
+
+    if target is None:
+        console.print("\n[yellow]No target selected:[/] no APs were found in these files.")
+        return
+
+    console.print(f"\n[bold]Target:[/] {target.label}")
+    detail = (
+        f"channel {target.channel or '?'}  ·  {target.encryption}"
+        f"  ·  clients {len(target.clients)}"
+        f"  ·  handshake {'yes' if target.handshake else 'no'}"
+        f"  ·  pmkid {'yes' if target.pmkid else 'no'}"
+    )
+    console.print(Text(f"  {detail}"))
+    if target.clients:
+        console.print(Text(f"  first client: {target.clients[0]}"))
+    console.print(Text(f"  evidence from: {', '.join(target.sources)}", style="dim"))
+
+    if not show_commands:
+        return
+    planned = case.playbook(target)
+    if not planned:
+        return
+    console.print("\n[bold]Command plan[/] (advisory text only — nothing is executed):")
+    table = Table(show_header=True, box=None, pad_edge=False)
+    table.add_column("Risk", width=10)
+    table.add_column("Tool", width=12)
+    table.add_column("Purpose", overflow="fold")
+    for cmd in planned:
+        table.add_row(
+            Text(cmd.risk, style=_risk_style(cmd.risk)),
+            Text(cmd.tool),
+            Text(cmd.purpose),
+        )
+    console.print(table)
+    for cmd in planned:
+        console.print(Text(f"  $ {cmd.command}", style="bold"))
+        if cmd.note:
+            console.print(Text(f"    {cmd.note}", style="dim"))
+
+
+def _write_case_json(case: Case, target: Target | None, path: str) -> None:
+    payload = case.to_dict()
+    if target is not None:
+        payload["target"] = target.to_dict()
+        payload["commands"] = [c.to_dict() for c in case.playbook(target)]
+    Path(path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _fill_cheatsheet(
+    console: Console,
+    case: Case,
+    target: Target | None,
+    *,
+    template: str,
+    filled_out: str | None,
+    iface: str,
+    my_mac: str | None,
+) -> str | None:
+    """Fill a cheat-sheet template with what the capture proves."""
+    tmpl = Path(template)
+    if not tmpl.exists():
+        console.print(Text(f"Cannot read template {template!r}", style="red"))
+        return None
+    text = tmpl.read_text(encoding="utf-8", errors="ignore")
+    out_path = (
+        Path(filled_out) if filled_out else tmpl.with_name(f"{tmpl.stem}.filled{tmpl.suffix}")
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    bssid_file = None
+    if "<BSSID_FILE>" in text or "<bssid_file>" in text:
+        bssid_file = str(out_path.parent / "bssids.txt")
+        bssids = sorted({f"{b} {r.ssid}".strip() for b, r in case.inventory.items()})
+        Path(bssid_file).write_text("\n".join(bssids) + "\n", encoding="utf-8")
+
+    pcap = case.pcaps[0].path if case.pcaps else None
+    csv_path = case.csvs[0].path if case.csvs else None
+    values = build_values(
+        target,
+        iface=iface,
+        pcap=pcap,
+        csv_path=csv_path,
+        bssid_file=bssid_file,
+        extra={"my_mac": my_mac or ""},
+    )
+    result = fill_template(text, values)
+    out_path.write_text(result.text, encoding="utf-8")
+
+    total = sum(result.counts.values())
+    console.print(
+        f"\n[bold]Cheat-sheet:[/] {total} placeholder(s) filled, "
+        f"{len(result.missing)} left for you → {out_path}"
+    )
+    if result.missing:
+        console.print(Text("  still manual: " + ", ".join(result.missing), style="yellow"))
+    if bssid_file:
+        console.print(Text(f"  wrote BSSID list → {bssid_file}", style="dim"))
+    return str(out_path)
+
+
+@app.command()
+def inspect(
+    files: Annotated[
+        list[str],
+        typer.Argument(help="Evidence files: pcap/pcapng/cap, airodump CSV, `iw` scan dump."),
+    ],
+    iface: Annotated[
+        str, typer.Option("--iface", "-i", help="Monitor interface used in generated commands.")
+    ] = "wlan0mon",
+    ssid: Annotated[str | None, typer.Option("--ssid", help="Force the target SSID.")] = None,
+    bssid: Annotated[
+        str | None, typer.Option("--bssid", help="Force the target BSSID.")
+    ] = None,
+    template: Annotated[
+        str | None, typer.Option("--template", "-t", help="Cheat-sheet file to fill in.")
+    ] = None,
+    filled_out: Annotated[
+        str | None,
+        typer.Option("--filled-out", help="Where to write the filled cheat-sheet."),
+    ] = None,
+    out: Annotated[
+        str | None, typer.Option("--out", "-o", help="Write the whole case as JSON.")
+    ] = None,
+    show_commands: Annotated[
+        bool,
+        typer.Option("--commands/--no-commands", help="Print the generated command plan."),
+    ] = True,
+    watch: Annotated[
+        bool,
+        typer.Option("--watch", "-w", help="Keep polling the files while they are written."),
+    ] = False,
+    interval: Annotated[
+        float, typer.Option("--interval", help="Poll interval in seconds for --watch.")
+    ] = 2.0,
+    wordlist: Annotated[
+        str, typer.Option("--wordlist", help="Wordlist argument used in hashcat commands.")
+    ] = "/usr/share/wordlists/rockyou.txt",
+    my_mac: Annotated[
+        str | None, typer.Option("--my-mac", help="Your adapter MAC, fills <YOUR_MAC>.")
+    ] = None,
+) -> None:
+    """Channel scope + correlations + target + ready commands for any evidence files.
+
+    Reads each file once, keeps per-file attribution, and answers the questions a
+    handed-over capture raises: was this radio parked on one channel, do these files
+    belong together, what is duplicated, which AP is worth attacking, and which
+    command comes next with the real BSSID/channel already substituted.
+
+    With --watch it keeps polling files that airodump-ng is still writing and prints
+    only observations it has not printed before.
+    """
+    console = _console()
+    missing = [f for f in files if not Path(f).exists()]
+    if missing:
+        console.print(Text(f"Cannot read: {', '.join(missing)}", style="red"))
+        raise typer.Exit(EXIT_CAPTURE)
+
+    if watch:
+        _run_inspect_watch(
+            console,
+            files,
+            iface=iface,
+            interval=interval,
+            wordlist=wordlist,
+            ssid=ssid,
+            bssid=bssid,
+            template=template,
+            filled_out=filled_out,
+            my_mac=my_mac,
+            show_commands=show_commands,
+        )
+        return
+
+    case = build_case(files, iface=iface, wordlist=wordlist)
+    target = case.select_target(ssid=ssid, bssid=bssid)
+    _render_case(console, case, target=target, show_commands=show_commands)
+
+    if template:
+        _fill_cheatsheet(
+            console,
+            case,
+            target,
+            template=template,
+            filled_out=filled_out,
+            iface=iface,
+            my_mac=my_mac,
+        )
+    if out:
+        _write_case_json(case, target, out)
+        console.print(f"\nWrote {out}")
+
+
+def _run_inspect_watch(
+    console: Console,
+    files: list[str],
+    *,
+    iface: str,
+    interval: float,
+    wordlist: str,
+    ssid: str | None,
+    bssid: str | None,
+    template: str | None,
+    filled_out: str | None,
+    my_mac: str | None,
+    show_commands: bool,
+) -> None:
+    watcher = CaseWatcher(files, iface=iface, wordlist=wordlist)
+    console.print(
+        f"[bold]Watching[/] {len(files)} file(s) every {interval:g}s — Ctrl-C to stop."
+    )
+    try:
+        while True:
+            case, events = watcher.poll()
+            if case is None:
+                time.sleep(interval)
+                continue
+            if not events:
+                time.sleep(interval)
+                continue
+            # A file appeared or grew: print the *new* observations with attribution.
+            for event in events:
+                style = "green" if event.kind == "finding" else "cyan"
+                if event.kind == "warning":
+                    style = "red"
+                console.print(Text(f"{event}", style=style))
+            if template:
+                _fill_cheatsheet(
+                    console, case, case.select_target(ssid=ssid, bssid=bssid),
+                    template=template, filled_out=filled_out, iface=iface, my_mac=my_mac,
+                )
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        console.print("\nStopped.")
+
+
+@app.command()
+def relate(
+    first: Annotated[str, typer.Argument(help="First evidence file (pcap, CSV or iw dump).")],
+    second: Annotated[str, typer.Argument(help="Second evidence file.")],
+) -> None:
+    """Decide whether two evidence files describe the same engagement."""
+    console = _console()
+    for path in (first, second):
+        if not Path(path).exists():
+            console.print(Text(f"Cannot read {path!r}", style="red"))
+            raise typer.Exit(EXIT_CAPTURE)
+
+    a = facts_from_path(first)
+    b = facts_from_path(second)
+    relation = relate_facts(a, b)
+
+    style = {
+        "related": "bold green",
+        "likely_related": "bold cyan",
+        "uncertain": "bold yellow",
+        "unrelated": "bold red",
+    }.get(relation.verdict, "bold")
+    console.print(Text(f"{relation.verdict}  ({relation.confidence} confidence)", style=style))
+    console.print(Text(relation.explanation))
+    console.print(
+        f"\n{Path(a.path).name}: {a.ap_count} AP(s), {len(a.ssids)} SSID(s), "
+        f"channels {sorted(a.channels) or '—'}"
+    )
+    console.print(
+        f"{Path(b.path).name}: {b.ap_count} AP(s), {len(b.ssids)} SSID(s), "
+        f"channels {sorted(b.channels) or '—'}"
+    )
+    if relation.signals:
+        table = Table(title="Signals")
+        table.add_column("Signal")
+        table.add_column("Score", justify="right")
+        table.add_column("Detail", overflow="fold")
+        for signal in relation.signals:
+            colour = "green" if signal.score > 0 else "red"
+            table.add_row(signal.name, Text(f"{signal.score:+.1f}", style=colour),
+                          Text(signal.detail))
+        console.print(table)
+    for warning in relation.warnings:
+        console.print(Text(f"[warning] {warning}", style="yellow"))
 
 
 if __name__ == "__main__":
