@@ -31,6 +31,39 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the first pass and empty for the rest.
 
 ### Added
+- **`airwarden focus CSV`** — reads the broad first-scan airodump-ng CSV and says
+  where to point the radio: channels are scored by what can actually be done there
+  (open > WEP > WPS > WPA2 with clients > SAE-only > enterprise), the APs on each
+  channel are ranked with the reason, and the exact `airodump-ng --band bg|a -c N -w
+  <stem>-cN <iface>` command is printed with the band flag and a per-channel file
+  stem. Unserved SSIDs that clients probe are surfaced as the hostile-portal /
+  captive-portal phishing lead. `--top`, `--iface`, `--workdir`, `--json`.
+- **`airwarden guide FILES...`** — builds the step-by-step, terminal-by-terminal
+  attack plan for one target from the per-channel `.cap`/`.csv`: a plain-language
+  `WHAT WE KNOW` block, the four terminals (`T1` capture, `T2` injection, `T3`
+  second adapter in managed mode, `T4` offline), phases of steps with BSSID /
+  channel / SSID / client MAC / interface / workdir already substituted, what each
+  command is for, the expected output and what to do when it does not appear, then
+  `ALTERNATIVES` for the fallback paths and a `TECHNIQUE COVERAGE` table over all
+  57 techniques. Branch-specific paths: open/hidden SSID (A0–A5), WEP (B1–B5),
+  WPA2-PSK with PMKID, WPS Pixie Dust / PIN, rogue AP, decrypt + cookies (C1–C12),
+  WPA3 transition downgrade and online-only SAE (D1–D5), 802.1X — MD5, GTC
+  downgrade, PEAP/TTLS rogue AP, TLS relay, air-hammer, EAP_buster, IMSI reading
+  (E1–E14), OWE (F1), post-connection MitM — Bettercap ARP spoof, SSL strip, DNS
+  spoof, mitmproxy, BeEF, session reuse (P1–P9), nzyme WIDS (G1), and the phishing
+  paths — hostile portal (E8), captive portal (E9), cloned login page (E10),
+  Evilginx (E11) — offered when a client probes an SSID no AP serves
+  (`--probed-ssid`, or auto-detected) or on the enterprise branch. `--bssid`,
+  `--ssid`, `--iface`, `--iface2`, `--wordlist`, `--workdir`, `--eap` (repeatable;
+  otherwise read from the capture), `--probed-ssid`, `-o/--out`, `--json`. Advisory
+  only — the plan is printed, never executed; remaining unknowns are `<PLACEHOLDER>`.
+- **Technique catalogue** (`airwarden/techniques.py`): 57 numbered techniques
+  (R1–R4, A0–A5, B1–B5, C1–C12, D1–D5, E1–E14, F1, P1–P9, G1) with branch, trigger
+  condition, tools and one-line summary; `guide`'s coverage table and `focus` branch
+  labels are driven from it.
+- **CSV / `iw` per-AP SSID and channel now reach the case inventory**: file facts
+  gained `ap_ssid` / `ap_channel` maps, so `inspect`/`guide` know the SSID and
+  channel of an AP even when the evidence is only a `.csv` or an `iw dev scan` dump.
 - **`airwarden inspect`** — evidence triage for any mix of `.cap`/`.pcap`/`.pcapng`,
   airodump-ng `.csv` and `iw dev scan` dumps. Per file it reports the **channel
   scope** (`single_channel` … `multi_radio`, from channel share, change rate,

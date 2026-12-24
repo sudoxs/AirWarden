@@ -49,6 +49,7 @@ scope file. Default mode is passive/audit.
 | `active` (gated)    |   ✅   |   ⚠️   |    ❌    | Monitor-mode adapter, root, and a running Bettercap |
 | `monitor` (passive) |   ✅   |   ✅   |    ✅    | Python 3.11+ only — reads existing capture files    |
 | `inspect` / `relate` |   ✅   |   ✅   |    ✅    | Python 3.11+ only — reads files you already have     |
+| `focus` / `guide`   |   ✅   |   ✅   |    ✅    | Python 3.11+ only — reads a CSV / capture and prints a plan |
 | `knowledge`         |   ✅   |   ✅   |    ✅    | Python 3.11+ only — offline technique reference     |
 
 `analyze` is fully cross-platform: it only reads a capture you already have, so
@@ -393,6 +394,120 @@ Zero overlap: 1 AP(s) in scan-01.cap vs 1 in scan-01.csv, and no SSID or client 
 
 A single shared BSSID is `related`; a shared SSID or client is only
 `likely_related`; a file with nothing to compare is `uncertain`.
+
+### `focus` — where to point the radio after the wide scan
+
+The first scan is always wide (`airodump-ng --band abg`). Its CSV says which
+channels deserve a dedicated capture; `focus` reads that CSV, scores every channel
+by what an authorized engagement can actually do there (open > WEP > WPS > WPA2
+with clients > SAE-only > enterprise), ranks the APs on each channel with the
+reason, and prints the exact command that locks the radio onto the best channel:
+
+```bash
+airwarden focus scan-01.csv
+airwarden focus scan-01.csv --top 2
+airwarden focus scan-01.csv --iface wlan0mon --workdir ~/wifi --json
+```
+
+```text
+Focus plan — scan-01.csv   5 AP(s), 2 client(s)
+
+ #  Channel     Score  APs  Clients  Best target                        Capture command
+ 1  6 (2.4GHz)   8.0    2    1       Cafe-Free (aa:bb:cc:dd:ee:01)      sudo airodump-ng --band bg -c 6
+                                    [OPN]                              -w ~/wifi/scan-01-c6 wlan0mon
+ 2  1 (2.4GHz)   4.25   1    0       legacy-net (f0:9f:c2:00:00:01)     sudo airodump-ng --band bg -c 1
+                                    [WEP]                              -w ~/wifi/scan-01-c1 wlan0mon
+
+Channel 6 — targets
+  aa:bb:cc:dd:ee:01  Cafe-Free  OPN       open network — no password at all (fastest path)
+  f0:9f:c2:6a:88:26  Corp Net   WPA2-PSK  WPA2-PSK — handshake or PMKID then offline crack;
+                                         1 client(s) seen — a handshake is obtainable by deauth
+
+• clients probe SSID(s) no AP serves: OldNet — serve one with a fake AP for the
+  hostile-portal / captive-portal phishing path (airwarden guide ... --probed-ssid '<name>')
+```
+
+Every capture command carries the right band flag (`--band bg` for 2.4 GHz, `--band a`
+for 5 GHz), the channel, and a per-channel output stem, so the next step produces
+`scan-01-c6.cap` + `scan-01-c6.csv` and nothing overwrites anything else.
+
+### `guide` — the attack plan for one target, terminal by terminal
+
+Give it what the per-channel capture produced (`.cap`/`.pcap` and/or `.csv`) and,
+when the files hold more than one AP, the target chosen from `focus`:
+
+```bash
+airwarden guide scan-01-c6.cap scan-01-c6.csv
+airwarden guide scan-01-c6.cap scan-01-c6.csv --bssid F0:9F:C2:6A:88:26 -o guide.txt
+airwarden guide scan-01-c6.cap --eap peap --probed-ssid OldCorp
+```
+
+`guide` builds a plan for **one** target and labels every command with the terminal
+it runs in:
+
+| Terminal | What runs there |
+| --- | --- |
+| **T1** | capture — the monitor interface (`airodump-ng`, `hcxdumptool`, `reaver`) |
+| **T2** | injection — the same monitor interface (`aireplay-ng`, `mdk4`, `wacker`) |
+| **T3** | a second adapter in managed mode (`wpa_supplicant`, `hostapd-mana`, `eaphammer`, `dhclient`) |
+| **T4** | offline — no adapter (`hcxpcapngtool`, `hashcat`, `aircrack-ng`, `tshark`) |
+
+```text
+Corp Net (f0:9f:c2:6a:88:26) — channel 6 — WPA2-PSK
+
+WHAT WE KNOW
+  • encryption: wpa2
+  • WPS: enabled
+  • PMF: not required
+  • clients seen: 2 (aa:bb:cc:dd:ee:99, ba:49:a9:53:a1:8c)
+
+PHASE P1 — Capture the material
+  [1.1] (T1) Record this BSSID on this channel   [passive]
+      airodump-ng writes every frame for f0:9f:c2:6a:88:26 on channel 6 into Corp-Net-01.cap.
+      $ sudo airodump-ng -c 6 --bssid f0:9f:c2:6a:88:26 -w ~/wifi/Corp-Net wlan0mon
+      expect: top bar shows CH 6; the AP row appears; clients are listed below
+      if not: no AP row → wrong channel; check the CSV with `airwarden focus`
+  [1.2] (T2) Kick one client so it reconnects   [active]
+      ...
+```
+
+What every step carries:
+
+- **which terminal** (T1–T4) and **how risky** it is (`passive`, `active`,
+  `intrusive`),
+- **what it does and why** — plain language, written for someone who has not done
+  this before,
+- the **exact commands** with the target's BSSID, channel, SSID, client MAC,
+  interface and work directory already substituted,
+- **what you should see** (`expect`) and **what to do when you don't** (`if not`),
+- where the next step consumes the result (the password from step 1.5 goes into
+  `psk="<PSK>"` of the connection profile, the address from `ip a` into `<GATEWAY>`,
+  the cookie from `tshark` into `<COOKIE>`).
+
+Then come `ALTERNATIVES` — fallback paths for when the main path fails (WPS Pixie
+Dust, PMKID, the broadcast deauth, the rogue AP for a remembered network, the
+phishing paths, …) — and a **TECHNIQUE COVERAGE** table that names all 57
+techniques from `airwarden/techniques.py` and says, for each one, whether it is
+`used` in the main path, offered as an `alternative`, or `n/a` with the condition
+that would enable it.
+
+The catalogue spans every branch the walkthroughs cover: recon (R1–R4), open
+networks and hidden SSIDs (A0–A5), WEP (B1–B5), WPA2-PSK incl. PMKID, WPS, rogue AP
+and post-connection work (C1–C12), WPA3 transition/SAE (D1–D5), 802.1X — MD5, GTC
+downgrade, TLS relay, air-hammer, EAP_buster, IMSI extraction (E1–E14), OWE (F1),
+MitM/SSL strip/DNS spoof/mitmproxy/BeEF/session reuse (P1–P9), and the defensive
+nzyme WIDS check (G1). The phishing techniques — hostile portal (E8), captive
+portal (E9), cloning the real login page (E10) and Evilginx (E11) — are included
+and are offered whenever a client probes an SSID that no AP serves
+(`--probed-ssid`, or discovered automatically from the CSV/pcap) or on the
+enterprise branch.
+
+Options: `--bssid`/`--ssid` force the target (default: the highest-risk AP in the
+files); `--iface`/`--iface2` name the two radios; `-w/--wordlist`, `--workdir`;
+`--eap md5|gtc|tls|ttls|peap|sim` (repeatable, otherwise read from the capture's EAP
+frames); `--probed-ssid`; `-o/--out guide.txt` writes the plain-text plan;
+`--json` prints it machine-readably. `guide` is advisory: it never runs a command,
+and every `<PLACEHOLDER>` it prints must be filled from the previous step's output.
 
 ### `knowledge` — Wi-Fi technique reference
 

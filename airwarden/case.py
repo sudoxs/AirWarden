@@ -294,6 +294,15 @@ def _merge_inventory(case: Case) -> dict[str, ApRecord]:
             r.sources.add(fa.name)
             if enc and enc != "unknown":
                 r.encryption = enc
+        for bssid, ssid in fa.facts.ap_ssid.items():
+            r = rec(bssid)
+            r.sources.add(fa.name)
+            if ssid and ssid != "<hidden>" and not r.ssid:
+                r.ssid = ssid
+        for bssid, channel in fa.facts.ap_channel.items():
+            r = rec(bssid)
+            r.sources.add(fa.name)
+            r.channels.add(channel)
         for bssid, clients in fa.facts.associations.items():
             r = rec(bssid)
             r.clients.update(clients)

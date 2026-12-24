@@ -49,6 +49,8 @@ class FileFacts:
     clients: set[str] = field(default_factory=set)
     probes: set[str] = field(default_factory=set)
     encryption: dict[str, str] = field(default_factory=dict)
+    ap_ssid: dict[str, str] = field(default_factory=dict)  # BSSID -> SSID (CSV / iw)
+    ap_channel: dict[str, int] = field(default_factory=dict)  # BSSID -> channel (CSV / iw)
     material: set[str] = field(default_factory=set)  # BSSIDs with handshake or PMKID
     associations: dict[str, set[str]] = field(default_factory=dict)  # BSSID -> clients
     frames: int | None = None
@@ -211,8 +213,10 @@ def facts_from_csv(path: str) -> FileFacts:
         facts.bssids.add(bssid)
         if ap.essid:
             facts.ssids.add(ap.essid)
+            facts.ap_ssid[bssid] = ap.essid
         if ap.channel:
             facts.channels.add(ap.channel)
+            facts.ap_channel[bssid] = ap.channel
         facts.encryption[bssid] = _norm_enc(ap.enc)
         facts.clients.update(c.lower() for c in ap.clients)
         if ap.clients:
@@ -239,15 +243,21 @@ def facts_from_iw(path: str) -> FileFacts:
             continue
         s = re.match(r"^\s*SSID:\s*(.+)$", line)
         if s:
-            facts.ssids.add(s.group(1).strip())
+            ssid = s.group(1).strip()
+            facts.ssids.add(ssid)
+            facts.ap_ssid[current] = ssid
             continue
         c = re.match(r"^\s*DS Parameter set:\s*channel\s*(\d+)", line)
         if c:
-            facts.channels.add(int(c.group(1)))
+            channel = int(c.group(1))
+            facts.channels.add(channel)
+            facts.ap_channel[current] = channel
             continue
         d = re.search(r"^\s*\* primary channel:\s*(\d+)", line)
         if d:
-            facts.channels.add(int(d.group(1)))
+            channel = int(d.group(1))
+            facts.channels.add(channel)
+            facts.ap_channel[current] = channel
     return facts
 
 

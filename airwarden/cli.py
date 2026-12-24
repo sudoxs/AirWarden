@@ -30,6 +30,7 @@ from airwarden.config import load_settings, redact_mac
 from airwarden.exposure import classify_exposures, is_leak
 from airwarden.file_facts import facts_from_path
 from airwarden.file_facts import relate as relate_facts
+from airwarden.focus import build_focus
 from airwarden.follow import (
     CsvTailer,
     DedupStore,
@@ -42,6 +43,7 @@ from airwarden.follow import (
     format_cli_line,
     session_summary,
 )
+from airwarden.guide import build_guide, guide_to_text
 from airwarden.handshake_detector import detect as detect_handshakes_file
 from airwarden.live_analyzer import LiveAnalyzer
 from airwarden.models import TargetAssessment
@@ -1291,6 +1293,321 @@ def relate(
         console.print(table)
     for warning in relation.warnings:
         console.print(Text(f"[warning] {warning}", style="yellow"))
+
+
+@app.command()
+def focus(
+    csv_path: Annotated[str, typer.Argument(help="Broad airodump-ng CSV (the wide first scan).")],
+    iface: Annotated[
+        str, typer.Option("--iface", "-i", help="Monitor interface the capture will use.")
+    ] = "wlan0mon",
+    workdir: Annotated[
+        str, typer.Option("--workdir", help="Directory for captures.")
+    ] = "~/wifi",
+    top: Annotated[
+        int | None, typer.Option("--top", help="Show only the first N channels.")
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the plan as JSON.")] = False,
+) -> None:
+    """Decide which channels and targets to focus on after a wide scan.
+
+    Reads the airodump-ng CSV of a broad scan, scores every channel by what an
+    engagement can actually do on it (open > WEP > WPS > WPA2+clients > ...),
+    ranks the APs inside each channel with the reason, and prints the exact
+    airodump-ng command that locks onto the best channel.
+    """
+    console = _console()
+    if not Path(csv_path).exists():
+        console.print(Text(f"Cannot read {csv_path!r}", style="red"))
+        raise typer.Exit(EXIT_CAPTURE)
+
+    plan = build_focus(csv_path, iface=iface, workdir=workdir, top=top)
+    if as_json:
+        console.print_json(json.dumps(plan.to_dict()))
+        return
+
+    console.print(
+        Text(f"Focus plan — {plan.path}", style="bold")
+        + Text(f"   {plan.total_aps} AP(s), {plan.total_clients} client(s)", style="dim")
+    )
+    if not plan.channels:
+        for note in plan.notes:
+            console.print(Text(note, style="yellow"))
+        return
+
+    table = Table(title="Channels to capture, best first")
+    table.add_column("#", justify="right")
+    table.add_column("Channel", justify="right")
+    table.add_column("Score", justify="right")
+    table.add_column("APs", justify="right")
+    table.add_column("Clients", justify="right")
+    table.add_column("Best target", overflow="fold")
+    table.add_column("Capture command", overflow="fold")
+    for rank, ch in enumerate(plan.channels, start=1):
+        best = ch.best
+        table.add_row(
+            str(rank),
+            f"{ch.channel} ({ch.band})",
+            f"{ch.score:g}",
+            str(ch.ap_count),
+            str(ch.client_count),
+            f"{best.label}  [{best.branch}]" if best else "—",
+            ch.capture_command,
+        )
+    console.print(table)
+
+    for ch in plan.channels[:3]:
+        console.print()
+        console.print(Text(f"Channel {ch.channel} — targets", style="bold"))
+        t = Table(show_header=True, header_style="bold")
+        t.add_column("BSSID")
+        t.add_column("SSID")
+        t.add_column("Branch")
+        t.add_column("Why this one", overflow="fold")
+        for target in ch.targets:
+            t.add_row(
+                target.bssid,
+                target.ssid or "<hidden>",
+                target.branch,
+                "; ".join(target.why),
+            )
+        console.print(t)
+        console.print(Text(f"  next: {ch.capture_command}", style="cyan"))
+
+    if plan.notes:
+        console.print()
+        for note in plan.notes:
+            console.print(Text(f"• {note}", style="yellow"))
+
+
+_EAP_TYPE_NAMES = {
+    4: "md5",
+    6: "gtc",
+    13: "tls",
+    18: "sim",
+    21: "ttls",
+    23: "sim",
+    25: "peap",
+    50: "sim",
+}
+
+
+def _eap_from_case(case: Case) -> list[str]:
+    """EAP methods the captures already prove (EAP_TYPE artifacts)."""
+    found: set[str] = set()
+    for fa in case.pcaps:
+        for art in fa.artifacts:
+            if getattr(art, "kind", "") != "EAP_TYPE":
+                continue
+            eap_type = (getattr(art, "extra", None) or {}).get("eap_type")
+            name = _EAP_TYPE_NAMES.get(eap_type)
+            if name:
+                found.add(name)
+    return sorted(found)
+
+
+def _probed_absent(case: Case, target: Target) -> str | None:
+    """An SSID clients probe but no AP serves — the hostile-portal opening."""
+    known = {rec.ssid.lower() for rec in case.inventory.values() if rec.ssid}
+    for fa in case.files:
+        for probe in fa.facts.probes:
+            low = probe.lower()
+            if not probe or low in known or low == (target.ssid or "").lower():
+                continue
+            return probe
+    return None
+
+
+def _pcap_for(case: Case, target: Target) -> str | None:
+    """Prefer the capture whose inventory contains the target, else the first pcap."""
+    for fa in case.pcaps:
+        if target.bssid.lower() in {b.lower() for b in fa.facts.bssids}:
+            return fa.path
+    return case.pcaps[0].path if case.pcaps else None
+
+
+
+def _print_cmd(console: Console, cmd: str, indent: str) -> None:
+    """Print one command block: ``$`` on the first line, plain indent on the rest."""
+    lines = cmd.splitlines() or [""]
+    console.print(Text(f"{indent}$ {lines[0]}", style="bold"))
+    for line in lines[1:]:
+        console.print(Text(f"{indent}  {line}", style="bold"))
+
+def _render_guide(console: Console, guide: Any) -> None:
+    console.print(Text(guide.heading, style="bold"))
+    console.print()
+
+    console.print(Text("WHAT WE KNOW", style="bold"))
+    for fact in guide.facts:
+        console.print(Text(f"  • {fact}"))
+    if guide.warnings:
+        console.print()
+        console.print(Text("WARNINGS", style="bold"))
+        for warning in guide.warnings:
+            console.print(Text(f"  ! {warning}", style="yellow"))
+
+    console.print()
+    console.print(Text("TERMINALS", style="bold"))
+    terminals = Table(show_header=False, box=None, padding=(0, 2))
+    terminals.add_column(style="bold cyan")
+    terminals.add_column()
+    for tid, role in guide.terminals:
+        terminals.add_row(Text(tid), Text(role))
+    console.print(terminals)
+
+    for phase in guide.phases:
+        console.print()
+        console.rule(Text(f"PHASE {phase.id} — {phase.name}", style="bold"))
+        console.print(Text(f"  goal: {phase.goal}", style="dim"))
+        for step in phase.steps:
+            console.print()
+            title = Text()
+            title.append(f"  [{step.id}] ", style="bold")
+            title.append(f"{step.terminal} ", style="bold cyan")
+            title.append(step.title, style="bold")
+            title.append(f"   [{step.risk}]", style="dim")
+            if step.keep_running:
+                title.append("   (leave running)", style="dim")
+            console.print(title)
+            console.print(Text(f"      {step.explain}", style="dim"))
+            for cmd in step.commands:
+                _print_cmd(console, cmd, "      ")
+            if step.expect:
+                console.print(Text(f"      expect: {step.expect}", style="green"))
+            if step.if_fail:
+                console.print(Text(f"      if not: {step.if_fail}", style="yellow"))
+
+    if guide.alternatives:
+        console.print()
+        console.rule(Text("ALTERNATIVES — use these when the main path fails", style="bold"))
+        for alt in guide.alternatives:
+            console.print()
+            console.print(
+                Text(f"  {alt.technique} · {alt.name}", style="bold")
+                + Text(f"   (when: {alt.when})", style="dim")
+            )
+            for step in alt.steps:
+                console.print(Text(f"    [{step.id}] {step.terminal} · {step.title}", style="bold"))
+                for cmd in step.commands:
+                    _print_cmd(console, cmd, "        ")
+                if step.expect:
+                    console.print(Text(f"        expect: {step.expect}", style="green"))
+                if step.if_fail:
+                    console.print(Text(f"        if not: {step.if_fail}", style="yellow"))
+
+    console.print()
+    console.rule(Text("TECHNIQUE COVERAGE", style="bold"))
+    used = [c for c in guide.coverage if c.status == "used"]
+    alt = [c for c in guide.coverage if c.status == "alternative"]
+    na = [c for c in guide.coverage if c.status == "n/a"]
+    console.print(
+        Text(
+            f"{len(guide.coverage)} techniques: {len(used)} in the main path, "
+            f"{len(alt)} alternatives, {len(na)} not applicable here"
+        )
+    )
+    cov = Table(show_header=True, header_style="bold")
+    cov.add_column("ID")
+    cov.add_column("Technique")
+    cov.add_column("Status")
+    cov.add_column("Why", overflow="fold")
+    styles = {"used": "green", "alternative": "cyan", "n/a": "dim"}
+    for row in guide.coverage:
+        cov.add_row(
+            row.id, row.name, Text(row.status, style=styles.get(row.status, "")), row.reason
+        )
+    console.print(cov)
+
+
+@app.command()
+def guide(
+    files: Annotated[
+        list[str],
+        typer.Argument(help="Per-channel .cap/.pcap and/or .csv for the same target."),
+    ],
+    bssid: Annotated[str | None, typer.Option("--bssid", help="Force this target BSSID.")] = None,
+    ssid: Annotated[str | None, typer.Option("--ssid", help="Force this target SSID.")] = None,
+    iface: Annotated[
+        str, typer.Option("--iface", "-i", help="Monitor interface (T1/T2).")
+    ] = "wlan0mon",
+    iface2: Annotated[
+        str, typer.Option("--iface2", help="Second adapter in managed mode (T3).")
+    ] = "wlan1",
+    wordlist: Annotated[
+        str, typer.Option("--wordlist", "-w", help="Wordlist for the crack steps.")
+    ] = "/usr/share/wordlists/rockyou.txt",
+    workdir: Annotated[
+        str, typer.Option("--workdir", help="Directory for captures/output.")
+    ] = "~/wifi",
+    eap: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--eap",
+            help="EAP methods seen (md5, peap, ttls, tls, gtc, sim). Auto from the capture.",
+        ),
+    ] = None,
+    probed_ssid: Annotated[
+        str | None,
+        typer.Option(
+            "--probed-ssid",
+            help="SSID clients probe that no AP serves (hostile portal / phishing).",
+        ),
+    ] = None,
+    out: Annotated[
+        str | None, typer.Option("--out", "-o", help="Write the plain-text guide to this file.")
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the guide as JSON.")] = False,
+) -> None:
+    """Step-by-step, terminal-by-terminal plan to break into one Wi-Fi target.
+
+    Point it at the capture and/or CSV of a focused (single-channel) scan. The
+    target is chosen from the evidence (or forced with --bssid/--ssid); the plan
+    is built for its encryption type (open / WEP / WPA2 / WPA3 / 802.1X / OWE),
+    fills every command with the real BSSID, channel, client and file names,
+    names the terminal (T1-T4) each step runs in, explains what each command
+    does and what success looks like, and lists every technique of the catalogue
+    as used / alternative / not applicable.
+    """
+    console = _console()
+    missing = [f for f in files if not Path(f).exists()]
+    if missing:
+        console.print(Text(f"Cannot read: {', '.join(missing)}", style="red"))
+        raise typer.Exit(EXIT_CAPTURE)
+
+    case = build_case(files, iface=iface, wordlist=wordlist)
+    target = case.select_target(ssid=ssid, bssid=bssid)
+    if target is None:
+        console.print(Text("No target matches the evidence and --bssid/--ssid.", style="red"))
+        for candidate in case.targets(limit=10):
+            console.print(
+                Text(f"  {candidate.label}  ch {candidate.channel}  {candidate.encryption}")
+            )
+        raise typer.Exit(EXIT_CAPTURE)
+
+    eap_methods = sorted(set(_eap_from_case(case)) | {e.lower() for e in (eap or [])})
+    if probed_ssid is None:
+        probed_ssid = _probed_absent(case, target)
+
+    built = build_guide(
+        target,
+        iface=iface,
+        iface2=iface2,
+        wordlist=wordlist,
+        workdir=workdir,
+        pcap=_pcap_for(case, target),
+        eap=eap_methods,
+        probed_ssid=probed_ssid,
+    )
+
+    if out:
+        Path(out).write_text(guide_to_text(built), encoding="utf-8")
+    if as_json:
+        console.print_json(json.dumps(built.to_dict()))
+        return
+    _render_guide(console, built)
+    if out:
+        console.print(Text(f"\nGuide written to {out}", style="green"))
 
 
 if __name__ == "__main__":
