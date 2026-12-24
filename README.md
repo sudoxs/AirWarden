@@ -446,6 +446,14 @@ Every capture command carries the right band flag (`--band bg` for 2.4 GHz, `--b
 for 5 GHz), the channel, and a per-channel output stem, so the next step produces
 `scan-01-c6.cap` + `scan-01-c6.csv` and nothing overwrites anything else.
 
+airodump-ng writes more than one CSV per run: `scan-01.csv` (the scan itself),
+`scan-01.log.csv` (a headerless sighting log **without a channel column**) and
+`scan-01.kismet.csv` (Kismet format). Pass `scan-01.csv` to `focus`. If you hand it
+`scan-01.log.csv` and the scan CSV sits beside it, `focus` reads that file and notes
+the swap; on its own the log CSV still lists its APs with `channel=?` but cannot
+rank channels, and a CSV that is neither format exits with one clean error line
+(exit code `1`) instead of a traceback. `inspect` accepts all three.
+
 ### `guide` — the attack plan for one target, terminal by terminal
 
 Give it what the per-channel capture produced (`.cap`/`.pcap` and/or `.csv`) and,

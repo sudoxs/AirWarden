@@ -368,3 +368,12 @@ def test_cli_guide_unknown_target_lists_candidates(tmp_path: Path) -> None:
     )
     assert result.exit_code == cli.EXIT_CAPTURE
     assert "Corp Net" in result.output
+
+
+def test_cli_focus_garbage_csv_exits_cleanly(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.csv"
+    bad.write_text("Network,NetType,ESSID\nx,Infra,y\n", encoding="utf-8")
+    result = runner.invoke(cli.app, ["focus", str(bad)], env=ENV)
+    assert result.exit_code == cli.EXIT_CAPTURE
+    assert "Cannot read the scan CSV" in result.output
+    assert "Traceback" not in result.output

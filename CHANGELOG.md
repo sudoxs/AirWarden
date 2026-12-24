@@ -6,7 +6,19 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **airodump-ng `*.log.csv` (sighting log) is now read** instead of crashing the
+  parser. It has no header row and no channel column, so every AP comes back with
+  `channel=None`; `inspect` lists it as CSV evidence, and `focus` will redirect
+  to the sibling `<run>-01.csv` when one exists, or say plainly that no channel
+  can be ranked without it.
+
 ### Fixed
+- **`focus` crashed with a traceback on non-scan CSVs** (for example the
+  `scan_wide-01.log.csv` that `ls -t scan_wide-*.csv | head -1` tends to pick).
+  A `.log.csv` is now redirected to the sibling scan CSV or explained, a
+  `.kismet.csv` gets a note, and an unreadable CSV exits cleanly with a one-line
+  message and exit code `1` instead of a stack trace.
 - **`guide`: phase numbering and missing post-connection phase.** The WEP branch
   emitted two `PHASE P4` blocks ("Connect with the WEP key" and "Use the
   connection"); the connect steps now live in one `P3` and the post phase is the

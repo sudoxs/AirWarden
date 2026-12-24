@@ -255,6 +255,33 @@ def build_focus(
 ) -> FocusPlan:
     """Read the broad scan and rank channels + targets."""
     path = Path(csv_path)
+    notes: list[str] = []
+
+    # airodump writes several CSV flavours next to each other. `<run>-01.log.csv`
+    # is the sighting log (no channel column) and `<run>-01.kismet.csv` is Kismet's;
+    # only `<run>-01.csv` can answer "which channel first". Redirect when we can.
+    lower = path.name.lower()
+    from_logcsv = lower.endswith(".log.csv")
+    if from_logcsv:
+        sibling = path.with_name(path.name[: -len(".log.csv")] + ".csv")
+        if sibling.exists():
+            notes.append(
+                f"{path.name} is airodump-ng's sighting log (it has no channel column); "
+                f"read {sibling.name} instead"
+            )
+            path = sibling
+        else:
+            notes.append(
+                f"{path.name} is airodump-ng's sighting log: it carries no channel, so no "
+                "channel can be ranked. Pass the scan CSV written beside it "
+                f"({path.name.replace('.log.csv', '.csv')}) or re-scan with `airodump-ng -w <run>`"
+            )
+    elif lower.endswith(".kismet.csv"):
+        notes.append(
+            f"{path.name} is airodump-ng's Kismet CSV, not the scan CSV — pass the "
+            f"{path.name.replace('.kismet.csv', '.csv')} file (or use `airwarden inspect` for it)"
+        )
+
     result = ingest(csv_path=path)
     stem = path.stem
 
@@ -265,12 +292,15 @@ def build_focus(
         total_aps=len(result.aps),
         total_clients=len(result.clients),
     )
+    plan.notes.extend(notes)
 
     by_channel: dict[int, list[FocusTarget]] = {}
     for ap in result.aps.values():
         target = _target_of(ap)
         ch = target.channel
         if ch is None:
+            if from_logcsv:
+                continue
             plan.notes.append(
                 f"{target.label}: no channel in the CSV (hidden or 6 GHz) — "
                 "re-scan it with --band abg before choosing it"

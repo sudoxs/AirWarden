@@ -93,3 +93,43 @@ def test_ingest_merges_sources(tmp_path: Path) -> None:
 def test_ingest_needs_a_source() -> None:
     with pytest.raises(ValueError):
         ingest()
+
+
+_LOGCSV = """\
+Wed Dec 24 03:01:12 2026,1710000000.123456,Corp, Inc WiFi,AA:BB:CC:DD:EE:01, -45, WPA2, 0.000000, 0.000000, 0.000000, 0.000000, AP
+Wed Dec 24 03:01:14 2026,1710000002.000000,,AA:BB:CC:DD:EE:01, -52, , 0.000000, 0.000000, 0.000000, 0.000000, Client
+Wed Dec 24 03:01:15 2026,1710000003.000000,Free Cafe,AA:BB:CC:DD:EE:02, -70, OPN, 0.000000, 0.000000, 0.000000, 0.000000, AP
+Wed Dec 24 03:01:16 2026,1710000004.000000,Legacy,AA:BB:CC:DD:EE:03, -80, WEP, 0.000000, 0.000000, 0.000000, 0.000000, AP
+"""
+
+
+def test_parse_airodump_logcsv_sighting_log() -> None:
+    from airwarden.scan_ingestor import looks_like_airodump_logcsv, parse_airodump_logcsv
+
+    assert looks_like_airodump_logcsv(_LOGCSV)
+    assert not looks_like_airodump_logcsv(_CSV)
+    assert not looks_like_airodump_logcsv("not,a,valid,airodump,file\n")
+
+    res = parse_airodump_logcsv(_LOGCSV)
+    assert set(res.aps) == {
+        "aa:bb:cc:dd:ee:01",
+        "aa:bb:cc:dd:ee:02",
+        "aa:bb:cc:dd:ee:03",
+    }
+    corp = res.aps["aa:bb:cc:dd:ee:01"]
+    # ESSID holds a comma and survives the right-anchored split.
+    assert corp.essid == "Corp, Inc WiFi"
+    assert corp.enc == "WPA2"
+    # log.csv has no channel column at all.
+    assert corp.channel is None
+    assert res.aps["aa:bb:cc:dd:ee:02"].enc == "OPN"
+    assert res.aps["aa:bb:cc:dd:ee:03"].enc == "WEP"
+    assert [c.station for c in res.clients] == ["aa:bb:cc:dd:ee:01"]
+    assert res.clients[0].power == -52
+
+
+def test_parse_airodump_csv_dispatches_logcsv_and_still_rejects_garbage() -> None:
+    res = parse_airodump_csv(_LOGCSV)
+    assert len(res.aps) == 3
+    with pytest.raises(ValueError):
+        parse_airodump_csv("Station MAC, First time seen\n")

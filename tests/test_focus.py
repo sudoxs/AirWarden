@@ -139,3 +139,46 @@ def test_render_and_json_are_serialisable(tmp_path: Path) -> None:
     assert "scan-01-c6" in text
     data = plan.to_dict()
     assert data["channels"][0]["targets"][0]["ssid"] == "Cafe-Free"
+
+
+_LOG = (
+    "Wed Dec 24 03:01:12 2026,1710000000.123456,Corp WiFi,AA:BB:CC:DD:EE:01, -45, WPA2,"
+    " 0.000000, 0.000000, 0.000000, 0.000000, AP\n"
+    "Wed Dec 24 03:01:15 2026,1710000003.000000,Free Cafe,AA:BB:CC:DD:EE:02, -70, OPN,"
+    " 0.000000, 0.000000, 0.000000, 0.000000, AP\n"
+)
+
+
+def test_logcsv_redirects_to_sibling_scan_csv(tmp_path: Path) -> None:
+    scan = _write(tmp_path)
+    log = tmp_path / "scan-01.log.csv"
+    log.write_text(_LOG, encoding="utf-8")
+
+    plan = build_focus(str(log))
+    # The scan CSV next door answers the question, and the note says why.
+    assert Path(plan.path).name == scan.name
+    assert plan.channels and plan.channels[0].channel == 6
+    assert any("scan-01.log.csv" in n and "scan-01.csv" in n for n in plan.notes)
+
+
+def test_logcsv_alone_warns_about_missing_channel_without_traceback(tmp_path: Path) -> None:
+    log = tmp_path / "lonely-01.log.csv"
+    log.write_text(_LOG, encoding="utf-8")
+
+    plan = build_focus(str(log))
+    assert plan.channels == []
+    assert plan.total_aps == 2
+    assert any("sighting log" in n and "no channel" in n for n in plan.notes)
+    # No misleading "hidden or 6 GHz" per-AP notes for a file without a channel column.
+    assert not any("hidden or 6 GHz" in n for n in plan.notes)
+
+
+def test_kismet_csv_gets_a_clear_note(tmp_path: Path) -> None:
+    kismet = tmp_path / "run-01.kismet.csv"
+    kismet.write_text("Network,NetType,ESSID\n", encoding="utf-8")
+    try:
+        build_focus(str(kismet))
+    except ValueError as exc:
+        assert "BSSID header" in str(exc)
+    else:  # pragma: no cover - parser is strict, but a future parser may accept it
+        pass

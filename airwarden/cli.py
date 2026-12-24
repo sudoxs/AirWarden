@@ -1321,7 +1321,17 @@ def focus(
         console.print(Text(f"Cannot read {csv_path!r}", style="red"))
         raise typer.Exit(EXIT_CAPTURE)
 
-    plan = build_focus(csv_path, iface=iface, workdir=workdir, top=top)
+    try:
+        plan = build_focus(csv_path, iface=iface, workdir=workdir, top=top)
+    except (ValueError, OSError) as exc:
+        console.print(Text(f"Cannot read the scan CSV: {exc}", style="red"))
+        console.print(
+            Text(
+                "Pass the airodump-ng scan CSV (<run>-01.csv), not .log.csv/.kismet.csv.",
+                style="dim",
+            )
+        )
+        raise typer.Exit(EXIT_CAPTURE) from None
     if as_json:
         console.print_json(json.dumps(plan.to_dict()))
         return

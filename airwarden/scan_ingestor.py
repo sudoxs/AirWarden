@@ -105,10 +105,105 @@ def _parse_int(value: str | None) -> int | None:
         return None
 
 
+# airodump-ng also writes a second file, ``<run>-01.log.csv``: one line per
+# sighting, no header row, 11 columns:
+#
+#   local time, GPS time, ESSID, BSSID, RSSI, security, lat, lon, lat err,
+#   lon err, AP|Client
+#
+# Client rows keep the station MAC in the BSSID column and an empty ESSID. The
+# file has **no channel column**, so it cannot answer "which channel first" on
+# its own; it is still a real scan output and must not look like a broken file.
+_LOGCSV_TYPES = ("AP", "Client")
+_MAC_FIXED = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
+
+
+def _logcsv_security(value: str | None) -> str | None:
+    sec = (value or "").upper()
+    if "WPA2" in sec:
+        return "WPA2"
+    if "WPA3" in sec:
+        return "WPA3"
+    if "WPA" in sec:
+        return "WPA"
+    if "WEP" in sec:
+        return "WEP"
+    if "OPN" in sec or "OPEN" in sec:
+        return "OPN"
+    return None
+
+
+def looks_like_airodump_logcsv(text: str) -> bool:
+    """True when ``text`` looks like an airodump-ng ``*.log.csv`` file.
+
+    The distinguishing feature is the trailing ``AP`` / ``Client`` tag on a line
+    that otherwise has 11 comma-separated fields; the regular scan CSV has a
+    header row instead, so it never matches.
+    """
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.rsplit(",", 5)
+        if len(parts) != 6 or parts[5].strip() not in _LOGCSV_TYPES:
+            return False
+        return len(line.split(",")) >= 11
+    return False
+
+
+def parse_airodump_logcsv(text: str) -> ScanResult:
+    """Parse an airodump-ng ``*.log.csv`` (sighting log) into a ScanResult.
+
+    The ESSID may contain commas, so each row is split from the right: the last
+    field is the kind, the five before it are the GPS block, and the leading
+    fields are peeled with a bounded ``rsplit``. Every AP therefore comes back
+    with ``channel=None`` — use the ``<run>-01.csv`` file when channels matter.
+    """
+    result = ScanResult()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        tail = line.rsplit(",", 5)
+        if len(tail) != 6:
+            continue
+        head, _lat, _lon, _lat_err, _lon_err, kind = tail
+        kind = kind.strip()
+        if kind not in _LOGCSV_TYPES:
+            continue
+        head_fields = head.rsplit(",", 3)
+        if len(head_fields) != 4:
+            continue
+        prefix, mac, rssi, security = (part.strip() for part in head_fields)
+        if not _MAC_FIXED.match(mac):
+            continue
+        power = _parse_int(rssi)
+        if kind == "AP":
+            # prefix is "local time, GPS time, ESSID" — the ESSID itself may hold commas
+            essid = _clean(prefix.split(",", 2)[2]) if prefix.count(",") >= 2 else None
+            result.aps[mac.lower()] = ScanAP(
+                bssid=mac.lower(),
+                essid=essid,
+                channel=None,
+                band="unknown",
+                enc=_logcsv_security(security),
+                hidden=essid is None,
+            )
+        else:
+            result.clients.append(ScanClient(station=mac.lower(), power=power))
+    return result
+
+
 def parse_airodump_csv(text: str) -> ScanResult:
-    """Parse the text of an airodump-ng ``*.csv`` file into a ScanResult."""
+    """Parse the text of an airodump-ng ``*.csv`` file into a ScanResult.
+
+    Accepts both files airodump writes: the scan CSV (with a BSSID header) and
+    the headerless ``*.log.csv`` sighting log.
+    """
     lines = text.splitlines()
     if not any(line.startswith(_AP_HEADER) for line in lines):
+        if looks_like_airodump_logcsv(text):
+            return parse_airodump_logcsv(text)
         raise ValueError("not an airodump-ng CSV (missing BSSID header)")
 
     result = ScanResult()
