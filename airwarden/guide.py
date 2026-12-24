@@ -721,6 +721,7 @@ def _wpa2_branch(ctx: _Ctx) -> tuple[list[Phase], list[Alternative], set[str], s
         ),
     ]
     phases.append(Phase("P3", "Connect to the network", "Join the Wi-Fi with the PSK and reach the hosts.", connect))
+    phases.append(_post_phase(ctx, key_known=True))
 
     # --- alternatives ----------------------------------------------------
     if ctx.wps:
@@ -1175,8 +1176,6 @@ def _wep_branch(ctx: _Ctx) -> tuple[list[Phase], list[Alternative], set[str], se
             technique="B4",
         )
     ]
-    phases.append(Phase("P3", "Crack the WEP key", "Statistical recovery from the IVs.", crack))
-
     connect = [
         Step(
             "3.2",
@@ -1209,7 +1208,14 @@ def _wep_branch(ctx: _Ctx) -> tuple[list[Phase], list[Alternative], set[str], se
             technique="B5",
         ),
     ]
-    phases.append(Phase("P4", "Connect with the WEP key", "Join the network and reach the hosts.", connect))
+    phases.append(
+        Phase(
+            "P3",
+            "Crack the WEP key and connect",
+            "Statistical recovery from the IVs, then join the network with the key.",
+            crack + connect,
+        )
+    )
     phases.append(_post_phase(ctx, key_known=True))
 
     alts.append(

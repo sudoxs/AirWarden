@@ -23,6 +23,18 @@ engagements. It:
   if a condition/attack is met) and states that condition — e.g. WPA/WPA2 with no
   captured handshake, WPA3-SAE, OWE, or an Enterprise network reachable via a rogue AP,
 - scores per-AP risk and writes JSON, CSV, and HTML reports,
+- **triages evidence files** (`inspect` / `relate`): says whether a capture was
+  locked to one channel or sweeping, whether a `.csv` and a `.cap` come from the
+  same run, what is duplicated across files, fills a cheat sheet with the values
+  it observed (`--template`), and ranks the best target with ready commands,
+- **plans the next capture** (`focus`): reads the wide-scan CSV and says which
+  channels and targets to point the radio at, with the exact `airodump-ng`
+  command per channel (band flag + per-channel file stem),
+- **builds a step-by-step attack plan** (`guide`): for one target, prints the
+  commands for each terminal (T1–T4) with BSSID / channel / client already
+  substituted, explains what each command is for, what success looks like and
+  what to do on failure, lists fallbacks (`ALTERNATIVES`) and reports coverage
+  over all 57 techniques — advisory text only, nothing is executed,
 - for each target, **describes** the single authorized follow-up action that would
   reveal the most (clientless PMKID request, or a single-client targeted deauth on
   a named BSSID/channel to capture a handshake) — advice only, nothing is sent,
@@ -30,7 +42,10 @@ engagements. It:
 - **monitors growing capture files** (pcap, pcapng, csv, jsonl, log) in real time,
   polling every few seconds, deduplicating findings, and reporting repeat counts,
 - ships a **knowledge base of 22 Wi-Fi security techniques** across 11 categories,
-  searchable by keyword, category, tag, encryption type, or finding code.
+  searchable by keyword, category, tag, encryption type, or finding code,
+- carries a **57-entry technique catalogue** (`airwarden/techniques.py`, branches
+  R/A/B/C/D/E/F/P/G) that drives the `guide` coverage table and the `focus`
+  branch labels.
 
 Every active action goes through an `AuthorizationGate` that checks a signed-off
 scope file. Default mode is passive/audit.
@@ -461,7 +476,7 @@ WHAT WE KNOW
   • PMF: not required
   • clients seen: 2 (aa:bb:cc:dd:ee:99, ba:49:a9:53:a1:8c)
 
-PHASE P1 — Capture the material
+PHASE P1 — Collect the key material
   [1.1] (T1) Record this BSSID on this channel   [passive]
       airodump-ng writes every frame for f0:9f:c2:6a:88:26 on channel 6 into Corp-Net-01.cap.
       $ sudo airodump-ng -c 6 --bssid f0:9f:c2:6a:88:26 -w ~/wifi/Corp-Net wlan0mon
@@ -480,9 +495,10 @@ What every step carries:
 - the **exact commands** with the target's BSSID, channel, SSID, client MAC,
   interface and work directory already substituted,
 - **what you should see** (`expect`) and **what to do when you don't** (`if not`),
-- where the next step consumes the result (the password from step 1.5 goes into
-  `psk="<PSK>"` of the connection profile, the address from `ip a` into `<GATEWAY>`,
-  the cookie from `tshark` into `<COOKIE>`).
+- where the next step consumes the result (the password printed by step 2.2's
+  `hashcat --show` goes into `psk="<PSK>"` of the step 3.1 connection profile, the
+  gateway from `ip route` into `<GATEWAY>`, the cookie read by step 4.6's `tshark`
+  into `<COOKIE>` of step 4.7).
 
 Then come `ALTERNATIVES` — fallback paths for when the main path fails (WPS Pixie
 Dust, PMKID, the broadcast deauth, the rogue AP for a remembered network, the
@@ -564,12 +580,21 @@ Every setting can be supplied as an environment variable prefixed `AIRWARDEN_`
 
 ## What this tool does NOT do
 
-- **No broadcast deauth.** There is no broadcast, "all clients", multi-target,
-  or range deauthentication of any kind. The only disruptive primitive is a
-  single-BSSID, single-client action that must be in scope and individually
-  authorized.
-- **No cracking.** It records whether handshake/PMKID material was observed; it
-  does not attempt to recover keys.
+- **It never executes the plan.** `guide` (and the command plans printed by
+  `inspect` and `focus`) is text on your screen. AirWarden does not run
+  `aireplay-ng`, `hcxdumptool`, `hashcat`, `reaver`, `hostapd-mana` or any other
+  command it prints. If a printed plan contains a deauth, a WPS attempt, a
+  cracking command or a phishing AP, running it is your own act under your own
+  authorization — that guidance text is not gated by the `AuthorizationGate`,
+  which only guards the tool's own `active` action.
+- **No broadcast deauth sent by the tool.** There is no broadcast, "all clients",
+  multi-target, or range deauthentication performed by AirWarden; the only
+  disruptive primitive it can send is the gated single-BSSID, single-client
+  action. (`guide` may print a broadcast-deauth *command* as an operator fallback
+  when no client MAC is known — it is text, not something the tool transmits.)
+- **No cracking.** It records whether handshake/PMKID material was observed and
+  may print the `hashcat` command to try, but it does not attempt to recover keys
+  itself.
 - **No detection evasion.** No MAC spoofing helpers, no IDS/WIDS evasion, no
   stealth modes.
 - **No mass targeting.** Active actions take one explicit, in-scope BSSID at a

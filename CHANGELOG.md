@@ -7,6 +7,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- **`guide`: phase numbering and missing post-connection phase.** The WEP branch
+  emitted two `PHASE P4` blocks ("Connect with the WEP key" and "Use the
+  connection"); the connect steps now live in one `P3` and the post phase is the
+  single `P4`. The WPA2 branch had no post-connection phase at all even though its
+  coverage table marked P1/P2/P3/P9 as `used`; it now ends with `P4` (gateway,
+  host discovery, admin panel, isolation, decrypt, session reuse), so the
+  instructions about where a value is consumed by the next step (PSK → `psk=`,
+  gateway → `<GATEWAY>`, cookie → `<COOKIE>`) hold for the WPA2 path too.
 - **EAPOL-Key parsing read the wrong offsets**, which is why a capture could contain
   a complete 4-way handshake and still report none. `bytes(frame[EAPOL].payload)`
   starts at `key_descriptor_type`, not at the EAPOL header, so `key_info`,
